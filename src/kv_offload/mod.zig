@@ -351,26 +351,212 @@ pub const Manager = struct {
     /// read from the SSD in one offset-sorted batch. With `win`, each pin and id is handed to that window slot (the
     /// observer unpins them when the GPU passes it); otherwise the caller owns the pins (`unpin`).
     pub fn fetch(self: *Manager, req_slot: u8, layer: u8, pages: []const u32, phys_out: []SlabId, win: ?*window.Slot) Error!FetchResult {
-        return self.fetchImpl(req_slot, layer, pages, phys_out, win, .p0);
+        return self.fetchImpl(req_slot, layer, pages, phys_out, win, true);
     }
 
+    /// Prefill variant of `fetch`: identical semantics, except hits/misses stay in `probation` (`hit_count = 0`,
+    /// `sealed = true`) and never promote cold prefill pages into `protected` ahead of decode.
+    pub fn fetchPrefill(self: *Manager, req_slot: u8, layer: u8, pages: []const u32, phys_out: []SlabId, win: ?*window.Slot) Error!FetchResult {
+        return self.fetchImpl(req_slot, layer, pages, phys_out, win, false);
+    }
+
+    /// Demotes all `protected` slabs back to `probation` (`hit_count = 0`) so a new decode phase starts clean.
+    pub fn resetPrefillPromotion(self: *Manager) void {
+        self.pool.demoteAllToProbation();
+    }
+
+    /// Promotes already-resident pages of `(req_slot, layer)` into `protected` up to `prot_cap` (zero SSD I/O,
+    /// single `pool.mu` hold). Returns the number of pages promoted or refreshed in `protected`.
+    pub fn promoteResident(self: *Manager, req_slot: u8, layer: u8, pages: []const u32) u32 {
+        const gen = self.slotGen(req_slot) catch return 0;
+        return self.pool.promoteResidentBatch(req_slot, gen, layer, pages);
+    }
+
+    const BgPlanItem = struct {
+        page: u32,
+        fd: c_int,
+        offset: u64,
+        crc: u32,
+    };
+
+    fn bgPlanLess(_: void, a: BgPlanItem, b: BgPlanItem) bool {
+        if (a.fd != b.fd) return a.fd < b.fd;
+        return a.offset < b.offset;
+    }
+
+    const BgRunSpan = struct {
+        start: u16,
+        len: u16,
+    };
+
+    const BgParallelCtx = struct {
+        m: *Manager,
+        req_slot: u8,
+        layer: u8,
+        gen: u32,
+        plan: []const BgPlanItem,
+        runs: []const BgRunSpan,
+        hits: std.atomic.Value(u32) = .init(0),
+        misses: std.atomic.Value(u32) = .init(0),
+        busy: std.atomic.Value(bool) = .init(false),
+        io_err: std.atomic.Value(bool) = .init(false),
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn runPart(raw: *anyopaque, part: usize) void {
+            const self: *BgParallelCtx = @ptrCast(@alignCast(raw));
+            if (self.stop.load(.acquire)) return;
+            const m = self.m;
+            if (!m.engine.gov.tryAcquireBgRead(@intCast(m.engine.w_max))) {
+                self.busy.store(true, .release);
+                self.stop.store(true, .release);
+                return;
+            }
+            defer m.engine.gov.releaseBgRead();
+            const span = self.runs[part];
+            const items = self.plan[span.start..][0..span.len];
+            var run_reqs: [4]io_engine.ReadReq = undefined;
+            var run_slabs: [4]SlabId = undefined;
+            var run_crcs: [4]u32 = undefined;
+            var i: usize = 0;
+            while (i < items.len and !self.stop.load(.acquire)) {
+                var run_n: usize = 0;
+                while (i < items.len and run_n < run_reqs.len) {
+                    const item = items[i];
+                    i += 1;
+                    const key: PageKey = .{ .req_slot = self.req_slot, .layer = self.layer, .req_gen = self.gen, .page_id = item.page };
+                    const a = m.pool.acquirePrefetch(key) catch |e| {
+                        if (e == error.PoolExhausted) {
+                            self.stop.store(true, .release);
+                            break;
+                        }
+                        for (run_slabs[0..run_n]) |s| m.pool.fillFailed(s);
+                        self.io_err.store(true, .release);
+                        self.stop.store(true, .release);
+                        return;
+                    };
+                    if (a.hit) {
+                        m.pool.unpinSlab(a.slab);
+                        _ = self.hits.fetchAdd(1, .monotonic);
+                        if (run_n > 0) break;
+                        continue;
+                    }
+                    run_reqs[run_n] = .{
+                        .fd = item.fd,
+                        .offset = item.offset,
+                        .dst = m.pool.slabBytes(a.slab),
+                        .tag = @intCast(run_n),
+                    };
+                    run_slabs[run_n] = a.slab;
+                    run_crcs[run_n] = item.crc;
+                    run_n += 1;
+                }
+                if (run_n > 0) {
+                    if (!m.engine.readRunDirectBg(run_reqs[0..run_n])) {
+                        for (run_slabs[0..run_n]) |s| m.pool.fillFailed(s);
+                        self.io_err.store(true, .release);
+                        self.stop.store(true, .release);
+                        return;
+                    }
+                    if (m.opts.verify_reads) {
+                        for (0..run_n) |k| {
+                            if (store.pageCrc(run_reqs[k].dst) != run_crcs[k]) {
+                                for (run_slabs[0..run_n]) |s| m.pool.fillFailed(s);
+                                self.io_err.store(true, .release);
+                                self.stop.store(true, .release);
+                                return;
+                            }
+                        }
+                    }
+                    for (run_slabs[0..run_n]) |s| {
+                        m.pool.fillDone(s);
+                        m.pool.unpinSlab(s);
+                    }
+                    _ = self.misses.fetchAdd(@intCast(run_n), .monotonic);
+                }
+            }
+        }
+    };
+
     /// Host-side read-ahead of pages the next sparse layer is likely to read: background priority, refused (`busy`)
-    /// while a P0 read is in flight. The pages stay resident, unpinned.
+    /// while a P0 read is in flight. Runs across up to `bg_max_workers` (QD=4) coalesced `preadv` runs without
+    /// ever acquiring `fetch_mu` or P0's `io_engine.part_mu`, checking the governor before every run.
     pub fn prefetch(self: *Manager, req_slot: u8, layer: u8, pages: []const u32) Error!FetchResult {
-        var out: [64]SlabId = undefined;
+        const gen = try self.beginRead(req_slot);
+        defer self.endRead();
         var total: FetchResult = .{};
+        // Fast check before scanning if P0 is already in flight.
+        if (!self.engine.gov.tryAcquireBgRead(@intCast(self.engine.w_max))) {
+            return .{ .busy = true };
+        }
+        self.engine.gov.releaseBgRead();
+
+        const io_ = io();
+        var plan_buf: [64]BgPlanItem = undefined;
+        var run_buf: [64]BgRunSpan = undefined;
+        const max_bg_run: usize = 4;
+        const slab_bytes: u64 = self.pool.page_bytes;
         var i: usize = 0;
         while (i < pages.len) {
-            const n = @min(@min(out.len, self.reqs.len), pages.len - i);
-            const r = try self.fetchImpl(req_slot, layer, pages[i..][0..n], out[0..n], null, .bg);
-            if (r.busy) {
-                total.busy = true;
-                break;
+            const chunk = pages[i..][0..@min(plan_buf.len, pages.len - i)];
+            i += chunk.len;
+            var n_plan: usize = 0;
+            // Filter out already-resident pages without touching pool frequency/tier or holding `self.mu`.
+            for (chunk) |page| {
+                const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = gen, .page_id = page };
+                if (self.pool.isResident(key)) {
+                    total.hits += 1;
+                    continue;
+                }
+                plan_buf[n_plan] = .{ .page = page, .fd = -1, .offset = 0, .crc = 0 };
+                n_plan += 1;
             }
-            for (out[0..n]) |s| self.pool.unpinSlab(s);
-            total.hits += r.hits;
-            total.misses += r.misses;
-            i += n;
+            if (n_plan == 0) continue;
+            // Locate all candidate misses in one short `self.mu` hold.
+            var n_located: usize = 0;
+            self.mu.lockUncancelable(io_);
+            if (self.slots[req_slot].delta) |d| {
+                for (plan_buf[0..n_plan]) |item| {
+                    if (d.locate(layer, item.page)) |l| {
+                        plan_buf[n_located] = .{ .page = item.page, .fd = l.fd, .offset = l.offset, .crc = l.crc };
+                        n_located += 1;
+                    }
+                }
+            }
+            self.mu.unlock(io_);
+            if (n_located == 0) continue;
+            std.mem.sort(BgPlanItem, plan_buf[0..n_located], {}, bgPlanLess);
+            // Partition into contiguous runs (up to 4 pages = 64 KiB each) for parallel QD=4 `preadv`.
+            var n_runs: usize = 0;
+            var j: usize = 0;
+            while (j < n_located) {
+                const start = j;
+                const run_fd = plan_buf[j].fd;
+                var expected_off = plan_buf[j].offset + slab_bytes;
+                j += 1;
+                while (j < n_located and (j - start) < max_bg_run) : (j += 1) {
+                    if (plan_buf[j].fd != run_fd or plan_buf[j].offset != expected_off) break;
+                    expected_off += slab_bytes;
+                }
+                run_buf[n_runs] = .{ .start = @intCast(start), .len = @intCast(j - start) };
+                n_runs += 1;
+            }
+            var bg_ctx: BgParallelCtx = .{
+                .m = self,
+                .req_slot = req_slot,
+                .layer = layer,
+                .gen = gen,
+                .plan = plan_buf[0..n_located],
+                .runs = run_buf[0..n_runs],
+            };
+            self.engine.runBgParts(n_runs, &bg_ctx, BgParallelCtx.runPart);
+            total.hits += bg_ctx.hits.load(.monotonic);
+            total.misses += bg_ctx.misses.load(.monotonic);
+            if (bg_ctx.io_err.load(.acquire)) return error.ReadFailed;
+            if (bg_ctx.busy.load(.acquire)) {
+                total.busy = true;
+                return total;
+            }
+            if (bg_ctx.stop.load(.acquire)) return total;
         }
         return total;
     }
@@ -398,7 +584,7 @@ pub const Manager = struct {
         for (misses) |s| self.pool.fillFailed(s);
     }
 
-    fn fetchImpl(self: *Manager, req_slot: u8, layer: u8, pages: []const u32, phys_out: []SlabId, win: ?*window.Slot, prio: io_engine.Prio) Error!FetchResult {
+    fn fetchImpl(self: *Manager, req_slot: u8, layer: u8, pages: []const u32, phys_out: []SlabId, win: ?*window.Slot, promote: bool) Error!FetchResult {
         std.debug.assert(phys_out.len >= pages.len);
         if (pages.len > self.reqs.len) return error.TooManyMisses;
         const gen = try self.beginRead(req_slot);
@@ -412,7 +598,7 @@ pub const Manager = struct {
         var acquired: usize = 0;
         for (pages) |page| {
             const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = gen, .page_id = page };
-            const a = self.pool.acquire(key) catch |e| {
+            const a = (if (promote) self.pool.acquire(key) else self.pool.acquireNoPromote(key)) catch |e| {
                 self.rollback(phys_out[0..acquired], n_miss);
                 return e;
             };
@@ -441,7 +627,7 @@ pub const Manager = struct {
             res.misses += 1;
         }
         if (n_miss > 0) {
-            switch (self.engine.preadBatch(self.reqs[0..n_miss], prio)) {
+            switch (self.engine.preadBatch(self.reqs[0..n_miss], .p0)) {
                 .ok => {},
                 .busy => {
                     self.rollback(phys_out[0..acquired], n_miss);
@@ -494,6 +680,7 @@ pub const Manager = struct {
                 const req: std.c.timespec = .{ .sec = 0, .nsec = 50_000 };
                 _ = std.c.nanosleep(&req, null);
             }
+            if (self.pool.isStale(s)) return error.ReadFailed;
         }
     }
 
@@ -511,6 +698,21 @@ pub const Manager = struct {
         if (!s.active or s.closing) return error.SlotInactive;
         const dropped = self.pool.invalidateFromPage(req_slot, s.gen, keep_pages);
         _ = s.delta.?.truncate(keep_pages);
+        return dropped;
+    }
+
+    /// Per-layer variant of `truncate`: drops ONLY pool pages and delta index entries of `(req_slot, layer)` with
+    /// `page_id >= keep_pages`, leaving every other layer on `req_slot` completely untouched (critical when layers
+    /// on the same request slot have different `page_tokens`, e.g. quantized trunk vs BF16 MTP).
+    pub fn truncateLayer(self: *Manager, req_slot: u8, layer: u8, keep_pages: u32) Error!u32 {
+        if (req_slot >= self.slots.len) return error.InvalidSlot;
+        const io_ = io();
+        self.mu.lockUncancelable(io_);
+        defer self.mu.unlock(io_);
+        const s = &self.slots[req_slot];
+        if (!s.active or s.closing) return error.SlotInactive;
+        const dropped = self.pool.invalidateFromPageLayer(req_slot, s.gen, layer, keep_pages);
+        _ = s.delta.?.truncateLayer(layer, keep_pages);
         return dropped;
     }
 
@@ -1313,5 +1515,132 @@ test "manager: endRequest waits for a fetch that is mid-read instead of closing 
     try testing.expect(run.ended.load(.acquire));
     m.unpin(&run.phys);
     try testing.expectEqual(@as(u32, 0), m.stats().pinned_pages);
+    try m.pool.verify();
+}
+
+test "manager: fetchPrefill does not promote multi-chunk prefill reads into protected" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    var gov: governor_mod.Governor = .{};
+    const m = try startWithPages(&tmp, &rb, &gov, 60, null);
+    defer m.destroy();
+    // Simulate multi-chunk prefill re-reading earlier pages multiple times via fetchPrefill.
+    var phys: [8]SlabId = undefined;
+    const prefill_pages = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    for (0..4) |_| {
+        _ = try m.fetchPrefill(0, 0, &prefill_pages, &phys, null);
+        for (prefill_pages, phys) |pg, s| try expectSlab(m, s, 1, 0, pg);
+        m.unpin(&phys);
+    }
+    // Protected tier must remain completely empty after prefill; promoteResident promotes only resident
+    // pages into protected with zero SSD I/O, and decode claims protected normally.
+    try testing.expectEqual(@as(u32, 0), m.pool.census().prot_n);
+    const promoted = m.promoteResident(0, 0, &.{ 0, 1, 2, 3, 9999 });
+    try testing.expectEqual(@as(u32, 4), promoted);
+    try testing.expectEqual(@as(u32, 4), m.pool.census().prot_n);
+    m.resetPrefillPromotion();
+    try testing.expectEqual(@as(u32, 0), m.pool.census().prot_n);
+    const decode_pages = [_]u32{ 40, 41, 42, 43, 44, 45, 46, 47 };
+    for (0..2) |_| {
+        _ = try m.fetch(0, 0, &decode_pages, &phys, null);
+        m.unpin(&phys);
+    }
+    try testing.expect(m.pool.census().prot_n >= decode_pages.len);
+    m.resetPrefillPromotion();
+    try testing.expectEqual(@as(u32, 0), m.pool.census().prot_n);
+    try m.pool.verify();
+}
+
+const BgGate = struct {
+    target_offset: u64,
+    entered: std.atomic.Value(bool) = .init(false),
+    release: std.atomic.Value(bool) = .init(false),
+
+    fn hook(ctx: ?*anyopaque, r: io_engine.ReadReq) bool {
+        const self: *BgGate = @ptrCast(@alignCast(ctx.?));
+        if (r.offset == self.target_offset) {
+            self.entered.store(true, .release);
+            var w: test_wait.Bounded = .{ .what = "BgGate release", .limit_ms = 5000 };
+            while (!self.release.load(.acquire)) w.tick() catch return false;
+        }
+        return store.preadAll(r.fd, r.dst, r.offset);
+    }
+};
+
+const BgPrefetchRunner = struct {
+    m: *Manager,
+    pages: []const u32,
+    res: ?FetchResult = null,
+    err: ?anyerror = null,
+
+    fn run(self: *BgPrefetchRunner) void {
+        if (self.m.prefetch(0, 0, self.pages)) |r| {
+            self.res = r;
+        } else |e| {
+            self.err = e;
+        }
+    }
+};
+
+test "manager: P1 prefetch never blocks concurrent P0 fetch on fetch_mu or io_engine.part_mu" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    var gov: governor_mod.Governor = .{};
+    const m = try startWithPages(&tmp, &rb, &gov, 60, null);
+    defer m.destroy();
+    // Locate page 0's file offset so the hook stalls ONLY P1's read of page 0.
+    const loc0 = m.slots[0].delta.?.locate(0, 0).?;
+    var gate: BgGate = .{ .target_offset = loc0.offset };
+    m.engine.test_hook = .{ .ctx = &gate, .pread = BgGate.hook };
+    defer m.engine.test_hook = null;
+    // Launch P1 prefetch for pages 0 and 1: it stalls inside page 0's direct pread.
+    var bg: BgPrefetchRunner = .{ .m = m, .pages = &.{ 0, 1 } };
+    const t = try std.Thread.spawn(.{}, BgPrefetchRunner.run, .{&bg});
+    var w: test_wait.Bounded = .{ .what = "P1 prefetch to reach page 0 pread" };
+    while (!gate.entered.load(.acquire)) try w.tick();
+    // While P1 is mid-pread on page 0, P0 fetch for pages 2 and 3 must finish immediately without blocking!
+    var phys: [2]SlabId = undefined;
+    const p0_res = try m.fetch(0, 0, &.{ 2, 3 }, &phys, null);
+    try testing.expectEqual(@as(u32, 2), p0_res.misses);
+    try expectSlab(m, phys[0], 1, 0, 2);
+    try expectSlab(m, phys[1], 1, 0, 3);
+    m.unpin(&phys);
+    // Release P1 and join cleanly.
+    gate.release.store(true, .release);
+    t.join();
+    try testing.expect(bg.err == null);
+    try testing.expect(bg.res != null);
+    try testing.expectEqual(@as(u32, 0), m.stats().pinned_pages);
+    try m.pool.verify();
+}
+
+test "manager: truncateLayer drops only the targeted layer while preserving other layers' higher page_ids" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    var gov: governor_mod.Governor = .{};
+    const m = try Manager.create(testing.allocator, testOptions(try tmpRoot(&tmp, &rb), &gov, 48));
+    defer m.destroy();
+    try m.beginRequest(0, 1, null);
+    // Layer 0 has 10 pages (0..9), Layer 1 has 20 pages (0..19) — simulating mixed page_tokens on one slot.
+    try writeTailPages(m, 0, 0, 0, 10, 1);
+    try writeTailPages(m, 0, 1, 0, 20, 1);
+    try testing.expect(m.flushAll(5000));
+    // Truncate ONLY layer 0 from page 5 onward.
+    const dropped = try m.truncateLayer(0, 0, 5);
+    try testing.expectEqual(@as(u32, 5), dropped);
+    var phys: [4]SlabId = undefined;
+    // Layer 0: pages 0..4 survive; page 5 is gone from both pool and disk index.
+    _ = try m.fetch(0, 0, &.{ 0, 4 }, phys[0..2], null);
+    try expectSlab(m, phys[0], 1, 0, 0);
+    try expectSlab(m, phys[1], 1, 0, 4);
+    m.unpin(phys[0..2]);
+    try testing.expectError(error.PageNotOnDisk, m.fetch(0, 0, &.{5}, phys[0..1], null));
+    // Layer 1: ALL pages 0..19 (including 5..19 > 5!) survive completely untouched!
+    _ = try m.fetch(0, 1, &.{ 0, 5, 12, 19 }, &phys, null);
+    for ([_]u32{ 0, 5, 12, 19 }, phys) |pg, s| try expectSlab(m, s, 1, 1, pg);
+    m.unpin(&phys);
     try m.pool.verify();
 }

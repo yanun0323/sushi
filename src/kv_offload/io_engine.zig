@@ -24,6 +24,9 @@ const io_util = @import("../io_util.zig");
 
 pub const max_workers: usize = 16;
 pub const default_workers: usize = 16;
+pub const bg_max_workers: usize = 4;
+pub const max_coalesce_iovecs: usize = 16;
+pub const max_coalesce_bytes: usize = 256 * 1024;
 
 pub const ReadReq = struct {
     fd: c_int,
@@ -38,6 +41,7 @@ pub const BatchResult = enum { ok, io_error, busy };
 
 pub const FlushStatus = enum { idle, more, blocked };
 pub const FlushFn = *const fn (ctx: *anyopaque) FlushStatus;
+pub const BgPartFn = *const fn (ctx: *anyopaque, part: usize) void;
 
 pub const TestHook = struct {
     ctx: ?*anyopaque = null,
@@ -83,6 +87,17 @@ pub const IoEngine = struct {
     workers: [max_workers - 1]?std.Thread = @splat(null),
     n_workers: usize = 0,
 
+    // Background prefetch pool (guarded by `bg_mu`, completely disjoint from P0's `part_mu`).
+    bg_mu: std.Io.Mutex = .init,
+    bg_cv: std.Io.Condition = .init,
+    bg_done_cv: std.Io.Condition = .init,
+    bg_batch: ?*BgBatch = null,
+    bg_seq: u64 = 0,
+    bg_busy: bool = false,
+    bg_stop: bool = false,
+    bg_workers: [bg_max_workers - 1]?std.Thread = @splat(null),
+    n_bg_workers: usize = 0,
+
     // Flush worker (guarded by `fl_mu`).
     fl_mu: std.Io.Mutex = .init,
     fl_cv: std.Io.Condition = .init,
@@ -96,6 +111,8 @@ pub const IoEngine = struct {
     reads: std.atomic.Value(u64) = .init(0),
     read_bytes: std.atomic.Value(u64) = .init(0),
     batches: std.atomic.Value(u64) = .init(0),
+    /// Actual `pread`/`preadv` syscalls issued after contiguous-run coalescing (tests assert coalescing).
+    coalesced_syscalls: std.atomic.Value(u64) = .init(0),
     /// Total worker entries into batches (tests assert exact-count wakeups).
     workers_entered: std.atomic.Value(u64) = .init(0),
     flush_runs: std.atomic.Value(u64) = .init(0),
@@ -106,6 +123,15 @@ pub const IoEngine = struct {
         next_part: std.atomic.Value(usize) align(2 * std.atomic.cache_line),
         failed: std.atomic.Value(bool) align(2 * std.atomic.cache_line) = .init(false),
         ctx: *BatchCtx align(std.atomic.cache_line),
+        parts: usize,
+        wake_budget: usize = 0,
+        active_workers: usize = 0,
+    };
+
+    const BgBatch = struct {
+        next_part: std.atomic.Value(usize) align(2 * std.atomic.cache_line),
+        ctx: *anyopaque align(2 * std.atomic.cache_line),
+        run_fn: BgPartFn,
         parts: usize,
         wake_budget: usize = 0,
         active_workers: usize = 0,
@@ -150,6 +176,19 @@ pub const IoEngine = struct {
         self.part_cv.broadcast(io);
         self.part_mu.unlock(io);
         for (to_join) |maybe| if (maybe) |t| t.join();
+        // Background prefetch workers.
+        self.bg_mu.lockUncancelable(io);
+        while (self.bg_busy) self.bg_done_cv.wait(io, &self.bg_mu) catch {};
+        self.bg_stop = true;
+        var bg_to_join: [bg_max_workers - 1]?std.Thread = undefined;
+        for (&bg_to_join, 0..) |*slot, i| {
+            slot.* = self.bg_workers[i];
+            self.bg_workers[i] = null;
+        }
+        self.n_bg_workers = 0;
+        self.bg_cv.broadcast(io);
+        self.bg_mu.unlock(io);
+        for (bg_to_join) |maybe| if (maybe) |t| t.join();
         const gpa = self.gpa;
         gpa.destroy(self);
     }
@@ -180,20 +219,185 @@ pub const IoEngine = struct {
         const n = ctx.reqs.len;
         const lo = part * n / ctx.parts;
         const hi = (part + 1) * n / ctx.parts;
+        const slice = ctx.reqs[lo..hi];
         var ok = true;
-        for (ctx.reqs[lo..hi]) |r| {
-            if (!ctx.engine.readOne(r)) ok = false;
+        var i: usize = 0;
+        while (i < slice.len) {
+            const fd = slice[i].fd;
+            var expected_off = slice[i].offset + slice[i].dst.len;
+            var run_bytes = slice[i].dst.len;
+            var j = i + 1;
+            while (j < slice.len and (j - i) < max_coalesce_iovecs) : (j += 1) {
+                const r = slice[j];
+                if (r.fd != fd or r.offset != expected_off) break;
+                if (run_bytes + r.dst.len > max_coalesce_bytes) break;
+                expected_off += r.dst.len;
+                run_bytes += r.dst.len;
+            }
+            if (!ctx.engine.readRun(slice[i..j])) ok = false;
+            i = j;
         }
         return ok;
     }
 
-    fn readOne(self: *IoEngine, r: ReadReq) bool {
-        _ = self.reads.fetchAdd(1, .monotonic);
-        _ = self.read_bytes.fetchAdd(r.dst.len, .monotonic);
-        if (comptime builtin.is_test) {
-            if (self.test_hook) |h| return h.pread(h.ctx, r);
+    /// Runs `n_parts` background work items across up to `bg_max_workers` (QD=4: caller + up to 3 persistent
+    /// lazy-spawned workers) using `bg_mu`, completely disjoint from P0's `part_mu` so P0 never waits on P1.
+    pub fn runBgParts(self: *IoEngine, n_parts: usize, ctx: *anyopaque, run_fn: BgPartFn) void {
+        if (n_parts == 0) return;
+        if (n_parts == 1) {
+            run_fn(ctx, 0);
+            return;
         }
-        return store.preadAll(r.fd, r.dst, r.offset);
+        const io = ioNow();
+        var batch: BgBatch = .{ .next_part = .init(1), .ctx = ctx, .run_fn = run_fn, .parts = n_parts };
+        var inline_only = false;
+        {
+            self.bg_mu.lockUncancelable(io);
+            defer self.bg_mu.unlock(io);
+            while (self.bg_busy and !self.bg_stop) self.bg_done_cv.wait(io, &self.bg_mu) catch {};
+            if (self.bg_stop) {
+                inline_only = true;
+            } else {
+                const want = @min(n_parts - 1, self.bg_workers.len);
+                while (self.n_bg_workers < want) : (self.n_bg_workers += 1) {
+                    const slot_idx = self.n_bg_workers;
+                    self.bg_workers[slot_idx] = std.Thread.spawn(.{}, bgWorkerMain, .{self}) catch break;
+                }
+                const wake_n = @min(want, self.n_bg_workers);
+                batch.wake_budget = wake_n;
+                self.bg_batch = &batch;
+                self.bg_seq +%= 1;
+                self.bg_busy = true;
+                for (0..wake_n) |_| self.bg_cv.signal(io);
+            }
+        }
+        if (inline_only) {
+            for (0..n_parts) |k| run_fn(ctx, k);
+            return;
+        }
+        run_fn(ctx, 0);
+        while (true) {
+            const k = batch.next_part.fetchAdd(1, .monotonic);
+            if (k >= n_parts) break;
+            run_fn(ctx, k);
+        }
+        self.bg_mu.lockUncancelable(io);
+        if (self.bg_batch == &batch) self.bg_batch = null;
+        while (batch.active_workers > 0) self.bg_done_cv.wait(io, &self.bg_mu) catch {};
+        self.bg_busy = false;
+        self.bg_done_cv.broadcast(io);
+        self.bg_mu.unlock(io);
+    }
+
+    fn bgWorkerMain(self: *IoEngine) void {
+        const io = ioNow();
+        var seen_seq: u64 = 0;
+        while (true) {
+            self.bg_mu.lockUncancelable(io);
+            while (!self.bg_stop and (self.bg_batch == null or self.bg_seq == seen_seq or self.bg_batch.?.wake_budget == 0)) {
+                self.bg_cv.wait(io, &self.bg_mu) catch {};
+            }
+            if (self.bg_stop) {
+                self.bg_mu.unlock(io);
+                return;
+            }
+            seen_seq = self.bg_seq;
+            const b = self.bg_batch.?;
+            b.wake_budget -= 1;
+            b.active_workers += 1;
+            self.bg_mu.unlock(io);
+            while (true) {
+                const k = b.next_part.fetchAdd(1, .monotonic);
+                if (k >= b.parts) break;
+                b.run_fn(b.ctx, k);
+            }
+            self.bg_mu.lockUncancelable(io);
+            b.active_workers -= 1;
+            if (b.active_workers == 0) self.bg_done_cv.broadcast(io);
+            self.bg_mu.unlock(io);
+        }
+    }
+
+    /// Reads one contiguous background run (up to `max_coalesce_iovecs` / `max_coalesce_bytes`) directly on
+    /// the caller's thread via `preadv` without touching `part_mu` or the P0 worker pool.
+    /// Caller must hold a governor background read slot (`gov.tryAcquireBgRead` / `gov.releaseBgRead`).
+    pub fn readRunDirectBg(self: *IoEngine, run: []const ReadReq) bool {
+        if (run.len == 0) return true;
+        _ = self.batches.fetchAdd(1, .monotonic);
+        return self.readRun(run);
+    }
+
+    /// Reads one background page directly on the caller's thread without touching `part_mu` or the P0 worker pool.
+    /// Caller must hold a governor background read slot (`gov.tryAcquireBgRead` / `gov.releaseBgRead`).
+    pub fn readOneDirectBg(self: *IoEngine, r: ReadReq) bool {
+        return self.readRunDirectBg(&.{r});
+    }
+
+    fn readRun(self: *IoEngine, run: []const ReadReq) bool {
+        var total_bytes: usize = 0;
+        for (run) |r| total_bytes += r.dst.len;
+        _ = self.reads.fetchAdd(run.len, .monotonic);
+        _ = self.read_bytes.fetchAdd(total_bytes, .monotonic);
+        if (comptime builtin.is_test) {
+            if (self.test_hook) |h| {
+                var ok = true;
+                for (run) |r| {
+                    if (!h.pread(h.ctx, r)) ok = false;
+                }
+                return ok;
+            }
+        }
+        _ = self.coalesced_syscalls.fetchAdd(1, .monotonic);
+        if (run.len == 1) return store.preadAll(run[0].fd, run[0].dst, run[0].offset);
+        return preadvAll(run[0].fd, run);
+    }
+
+    /// Coalesced `preadv` over a contiguous `(fd, offset)` run, handling short reads and `EINTR` by advancing
+    /// the remaining iovec slice until every byte lands.
+    fn preadvAll(fd: c_int, run: []const ReadReq) bool {
+        if (fd < 0 or run.len == 0 or run.len > max_coalesce_iovecs) return false;
+        var iov: [max_coalesce_iovecs]std.posix.iovec = undefined;
+        var next: usize = 0;
+        var head = run[0].dst;
+        var at: u64 = run[0].offset;
+        while (next < run.len) {
+            while (head.len == 0) {
+                next += 1;
+                if (next >= run.len) return true;
+                head = run[next].dst;
+            }
+            iov[0] = .{ .base = head.ptr, .len = head.len };
+            var n: usize = 1;
+            var total: usize = head.len;
+            var j = next + 1;
+            while (j < run.len and n < iov.len) : (j += 1) {
+                const d = run[j].dst;
+                if (d.len == 0) continue;
+                iov[n] = .{ .base = d.ptr, .len = d.len };
+                n += 1;
+                total += d.len;
+            }
+            if (io_util.checkedOffT(at, total) == null) return false;
+            const rc = std.c.preadv(fd, &iov, @intCast(n), @intCast(at));
+            if (rc < 0) {
+                if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+                return false;
+            }
+            if (rc == 0) return false;
+            var got: usize = @intCast(rc);
+            at += got;
+            while (got > 0) {
+                if (got < head.len) {
+                    head = head[got..];
+                    break;
+                }
+                got -= head.len;
+                next += 1;
+                if (next >= run.len) break;
+                head = run[next].dst;
+            }
+        }
+        return true;
     }
 
     fn runParts(self: *IoEngine, ctx: *BatchCtx, parts: usize) bool {
@@ -207,7 +411,7 @@ pub const IoEngine = struct {
             if (self.part_stop) {
                 inline_only = true;
             } else {
-                const want = @min(parts - 1, self.workers.len);
+                const want = @min(parts - 1, @min(self.w_max - 1, self.workers.len));
                 while (self.n_workers < want) : (self.n_workers += 1) {
                     const slot_idx = self.n_workers;
                     self.workers[slot_idx] = std.Thread.spawn(.{}, workerMain, .{self}) catch break;
@@ -578,4 +782,77 @@ test "io engine: destroy interrupts a flusher that is blocked behind reads" {
     while (script.calls.load(.acquire) < 3) try w.tick();
     eng.destroy(); // returns: stop wakes the timed wait and the loop exits
     try testing.expect(script.calls.load(.monotonic) < 1000);
+}
+
+test "io engine: preadv coalesces contiguous sorted runs into minimal syscalls for P0 and direct BG" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const page_len: usize = 16384;
+    const total_pages: usize = 12;
+    const file = try tmp.dir.createFile(ioNow(), "coalesce.kvp", .{ .read = true, .truncate = true });
+    defer file.close(ioNow());
+    var write_buf: [page_len]u8 = undefined;
+    for (0..total_pages) |p| {
+        @memset(&write_buf, @intCast(0x20 + p));
+        write_buf[0] = @intCast(p);
+        write_buf[page_len - 1] = @intCast(0xF0 - p);
+        try file.writePositionalAll(ioNow(), &write_buf, p * page_len);
+    }
+    const fd: c_int = file.handle;
+    var gov: governor_mod.Governor = .{};
+    // w_max = 1 puts all 10 requests in one sorted part: pages 0..7 (contiguous 8) + gap at 8..9 + pages 10..11 (contiguous 2).
+    const eng = try IoEngine.create(testing.allocator, .{ .w_max = 1, .gov = &gov });
+    defer eng.destroy();
+    const bufs = try testing.allocator.alloc([page_len]u8, 10);
+    defer testing.allocator.free(bufs);
+    const idxs = [_]usize{ 7, 11, 2, 0, 5, 10, 1, 6, 3, 4 }; // scrambled order
+    var reqs: [10]ReadReq = undefined;
+    for (idxs, 0..) |pg, i| {
+        reqs[i] = .{ .fd = fd, .offset = pg * page_len, .dst = &bufs[i], .tag = @intCast(pg) };
+    }
+    try testing.expectEqual(BatchResult.ok, eng.preadBatch(&reqs, .p0));
+    // Two contiguous runs (0..7 and 10..11) -> exactly 2 preadv syscalls instead of 10!
+    try testing.expectEqual(@as(u64, 2), eng.coalesced_syscalls.load(.monotonic));
+    try testing.expectEqual(@as(u64, 10), eng.reads.load(.monotonic));
+    for (reqs) |r| {
+        const pg: u8 = @intCast(r.tag);
+        try testing.expectEqual(pg, r.dst[0]);
+        try testing.expectEqual(@as(u8, 0x20 + pg), r.dst[17]);
+        try testing.expectEqual(@as(u8, 0xF0 - pg), r.dst[page_len - 1]);
+    }
+    // Direct background 4-page contiguous run uses exactly 1 preadv syscall.
+    try testing.expect(gov.tryAcquireBgRead(1));
+    defer gov.releaseBgRead();
+    var bg_reqs: [4]ReadReq = undefined;
+    for (0..4) |k| {
+        @memset(&bufs[k], 0);
+        bg_reqs[k] = .{ .fd = fd, .offset = (4 + k) * page_len, .dst = &bufs[k], .tag = @intCast(4 + k) };
+    }
+    try testing.expect(eng.readRunDirectBg(&bg_reqs));
+    try testing.expectEqual(@as(u64, 3), eng.coalesced_syscalls.load(.monotonic));
+    for (bg_reqs) |r| {
+        const pg: u8 = @intCast(r.tag);
+        try testing.expectEqual(pg, r.dst[0]);
+        try testing.expectEqual(@as(u8, 0xF0 - pg), r.dst[page_len - 1]);
+    }
+}
+
+test "io engine: runBgParts executes parallel QD=4 parts independently of P0 part_mu and joins cleanly" {
+    var gov: governor_mod.Governor = .{};
+    const eng = try IoEngine.create(testing.allocator, .{ .gov = &gov });
+    defer eng.destroy();
+    const Ctx = struct {
+        seen: [16]std.atomic.Value(u32) = @splat(.init(0)),
+        fn run(raw: *anyopaque, part: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.seen[part].fetchAdd(1, .acq_rel);
+        }
+    };
+    var ctx: Ctx = .{};
+    // Hold P0's `part_mu` while `runBgParts` executes to prove zero lock dependency on P0!
+    eng.part_mu.lockUncancelable(ioNow());
+    eng.runBgParts(16, &ctx, Ctx.run);
+    eng.part_mu.unlock(ioNow());
+    for (&ctx.seen) |*s| try testing.expectEqual(@as(u32, 1), s.load(.acquire));
+    try testing.expectEqual(@as(usize, bg_max_workers - 1), eng.n_bg_workers);
 }

@@ -6,7 +6,16 @@ using namespace mlx::steel;
 // Two simdgroups split D=256 (warp*128) and share exchange[2][512]; one 32-key tile per KV pass.
 static_assert(NSG == 2 && BK == 32, "sushi_qsa_nax_precise is written for 2 simdgroups and BK 32");
 constexpr int BD = 256, LD = 264, TDH = 8, TK = BK / 16;
+#ifdef QSA_SLAB
+const int qL=q_shape[2], kL=meta[0], Hq=q_shape[1], Hk=meta[10];
+const int n_slabs=meta[1], page_bytes=meta[2], blk_bytes=meta[3];
+const int off_kq=meta[4], off_ks=meta[5], off_kb=meta[6];
+const int off_vq=meta[7], off_vs=meta[8], off_vb=meta[9];
+const ulong q_row_bytes=ulong((BD*BITS)/8);
+const ulong s_row_bytes=ulong((BD/GS)*2);
+#else
 const int qL=q_shape[2], kL=k_shape[2], Hq=q_shape[1], Hk=k_shape[1];
+#endif
 const int gqa=Hq/Hk, KB=blocks_shape[2];
 const int s=threadgroup_position_in_grid.x;
 const int hk=threadgroup_position_in_grid.y;
@@ -18,7 +27,9 @@ const int p=kL-qL+s, complete=(p+1)/RATIO;
 const int sel_len=min(complete,KB)*RATIO, tail_start=complete*RATIO;
 const int L=sel_len+p+1-tail_start;
 const device int* blk=blocks+(long)bb*blocks_strides[0]+(long)s*blocks_strides[1];
-#if QSA_PACKED
+#ifdef QSA_SLAB
+const int s_tail_phys=tail_phys[s];
+#elif QSA_PACKED
 // k/v are the cache's packed affine words; ksc/kbi/vsc/vbi its per-group scales and biases.
 const device uint32_t* Kp=k+bb*k_strides[0]+hk*k_strides[1];
 const device uint32_t* Vp=v+bb*v_strides[0]+hk*v_strides[1];
@@ -48,11 +59,26 @@ for(int t0=0;t0<L;t0+=BK) {
   for(int i=tid;i<BK*32;i+=64) {
     int r=i>>5,c=i&31; uint4 value=uint4(0);
     if(r<rows) {
+#ifdef QSA_SLAB
+      const int vi=t0+r;
+      const int bi=vi/RATIO;
+      const int pb=(vi<sel_len)?blk[bi]:s_tail_phys;
+      const int in_blk=(vi<sel_len)?(vi-bi*RATIO):(vi-sel_len);
+      if(pb>=0 && (uint(pb)>>4)<uint(n_slabs)) {
+        const ulong bbase=sushi_qsa_slab_blk_base(pb,page_bytes,blk_bytes);
+        const ulong ridx=ulong(hk*RATIO+in_blk);
+        const device uint32_t* kq_p=(const device uint32_t*)(slab+bbase+ulong(off_kq)+ridx*q_row_bytes);
+        const device T* ks_p=(const device T*)(slab+bbase+ulong(off_ks)+ridx*s_row_bytes);
+        const device T* kb_p=(const device T*)(slab+bbase+ulong(off_kb)+ridx*s_row_bytes);
+        value=sushi_qsa_unpack8<T>(kq_p,ks_p,kb_p,c,BITS,GS);
+      }
+#else
       int pos=sushi_qsa_pos(blk,t0+r,sel_len,tail_start,RATIO);
 #if QSA_PACKED
       value=sushi_qsa_unpack8<T>(Kp+(long)pos*k_strides[2],Kscp+(long)pos*ksc_strides[2],Kbip+(long)pos*kbi_strides[2],c,BITS,GS);
 #else
       value=*((const device uint4*)(Kp+(long)pos*k_strides[2])+c);
+#endif
 #endif
     }
     *((threadgroup uint4*)(KV+r*LD)+c)=value;
@@ -101,11 +127,26 @@ for(int t0=0;t0<L;t0+=BK) {
   for(int i=tid;i<BK*32;i+=64) {
     int r=i>>5,c=i&31; uint4 value=uint4(0);
     if(r<rows) {
+#ifdef QSA_SLAB
+      const int vi=t0+r;
+      const int bi=vi/RATIO;
+      const int pb=(vi<sel_len)?blk[bi]:s_tail_phys;
+      const int in_blk=(vi<sel_len)?(vi-bi*RATIO):(vi-sel_len);
+      if(pb>=0 && (uint(pb)>>4)<uint(n_slabs)) {
+        const ulong bbase=sushi_qsa_slab_blk_base(pb,page_bytes,blk_bytes);
+        const ulong ridx=ulong(hk*RATIO+in_blk);
+        const device uint32_t* vq_p=(const device uint32_t*)(slab+bbase+ulong(off_vq)+ridx*q_row_bytes);
+        const device T* vs_p=(const device T*)(slab+bbase+ulong(off_vs)+ridx*s_row_bytes);
+        const device T* vb_p=(const device T*)(slab+bbase+ulong(off_vb)+ridx*s_row_bytes);
+        value=sushi_qsa_unpack8<T>(vq_p,vs_p,vb_p,c,BITS,GS);
+      }
+#else
       int pos=sushi_qsa_pos(blk,t0+r,sel_len,tail_start,RATIO);
 #if QSA_PACKED
       value=sushi_qsa_unpack8<T>(Vp+(long)pos*v_strides[2],Vscp+(long)pos*vsc_strides[2],Vbip+(long)pos*vbi_strides[2],c,BITS,GS);
 #else
       value=*((const device uint4*)(Vp+(long)pos*v_strides[2])+c);
+#endif
 #endif
     }
     *((threadgroup uint4*)(KV+r*LD)+c)=value;
@@ -149,8 +190,16 @@ const short qid = lane >> 2;
 const short fm = (qid & 4) | ((lane >> 1) & 3);
 const short fn = ((qid & 2) | (lane & 1)) * 4;
 
+#ifdef QSA_SLAB
+const int qL = q_shape[2], kL = meta[0], KB = blocks_shape[2];
+const int Hq = q_shape[1], Hk = meta[10], gqa = Hq / Hk;
+const int n_slabs = meta[1], page_bytes = meta[2], blk_bytes = meta[3];
+const int off_kq = meta[4], off_vq = meta[7];
+const int tq_tail_phys = tail_phys[tq];
+#else
 const int qL = q_shape[2], kL = k_shape[2], KB = blocks_shape[2];
 const int Hq = q_shape[1], Hk = k_shape[1], gqa = Hq / Hk;
+#endif
 const int bb = int(threadgroup_position_in_grid.z);
 const float scale2 = scl[0] * 1.44269504089f;
 const int p = kL - qL + tq;
@@ -164,10 +213,12 @@ const int h0 = kvh * gqa + fm;
 const int h1 = kvh * gqa + (r1_ok ? fm + 8 : fm);
 
 const int64_t sqh = q_strides[1], sql = q_strides[2];
-const uint skl = uint(k_strides[2]), svl = uint(v_strides[2]);
 const short fcol = 2 * fn;
+#ifndef QSA_SLAB
+const uint skl = uint(k_strides[2]), svl = uint(v_strides[2]);
 const device bfloat* kb = (const device bfloat*)k + bb * k_strides[0] + kvh * k_strides[1] + dh * 128 + fcol;
 const device bfloat* vb = (const device bfloat*)v + bb * v_strides[0] + kvh * v_strides[1] + dh * 128 + fcol;
+#endif
 const device bfloat* qp0 = (const device bfloat*)q + bb * q_strides[0] + h0 * sqh + tq * sql + dh * 128 + fcol;
 const device bfloat* qp1 = (const device bfloat*)q + bb * q_strides[0] + h1 * sqh + tq * sql + dh * 128 + fcol;
 const device int* blk = blocks + bb * blocks_strides[0] + tq * blocks_strides[1];
@@ -200,7 +251,11 @@ float max_s[2] = {-FLT_MAX, -FLT_MAX};
 float sum_s[2] = {0.0f, 0.0f};
 
 const int full_steps = nsel / SB;
+#ifdef QSA_SLAB
+auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : tq_tail_phys; };
+#else
 auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : complete; };
+#endif
 int nrow_b[4];
 int ncol_n[2];
 auto fetch_full = [&](int u0) {
@@ -212,7 +267,11 @@ auto fetch_full = [&](int u0) {
 auto fetch_tail = [&](int u0) {
   UNROLL for (short r = 0; r < 4; ++r) {
     const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
+#ifdef QSA_SLAB
+    nrow_b[r] = u < U ? blk_at(u) : -1;
+#else
     nrow_b[r] = u < U ? blk_at(u) : 0;
+#endif
   }
   UNROLL for (short f = 0; f < 2; ++f) {
     const int u = u0 + 4 * f + (fn >> 2);
@@ -225,12 +284,37 @@ if (full_steps > 0) {
   fetch_tail(0);
 }
 
+#ifdef QSA_SLAB
+#define QSA_NAX_SETUP_ROWS(IS_FULL) \
+  ulong k_off[4]; \
+  ulong v_off[4]; \
+  bool row_ok_s[4]; \
+  UNROLL for (short r = 0; r < 4; ++r) { \
+    const int pb = nrow_b[r]; \
+    row_ok_s[r] = (pb >= 0) && ((uint(pb) >> 4) < uint(n_slabs)); \
+    const ulong base = row_ok_s[r] \
+        ? (sushi_qsa_slab_blk_base(pb, page_bytes, blk_bytes) + ulong(kvh * 4 + (fm & 3)) * 512ul) \
+        : 0ul; \
+    k_off[r] = base + ulong(off_kq); \
+    v_off[r] = base + ulong(off_vq); \
+  }
+#define QSA_NAX_LOAD_K(R, JJ) \
+  (row_ok_s[(R)] ? *(const device vec<bfloat, 8>*)((const device bfloat*)(slab + k_off[(R)]) + dh * 128 + fcol + 32 * (JJ)) : vec<bfloat, 8>(0))
+#define QSA_NAX_LOAD_V(R, ID) \
+  (row_ok_s[(R)] ? *(const device vec<bfloat, 8>*)((const device bfloat*)(slab + v_off[(R)]) + dh * 128 + fcol + 16 * (ID)) : vec<bfloat, 8>(0))
+#else
+#define QSA_NAX_SETUP_ROWS(IS_FULL) \
+  uint krow[4]; \
+  UNROLL for (short r = 0; r < 4; ++r) { \
+    krow[r] = (IS_FULL) ? uint(nrow_b[r] * 4 + (fm & 3)) : uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1)); \
+  }
+#define QSA_NAX_LOAD_K(R, JJ) (*(const device vec<bfloat, 8>*)(kb + (krow[(R)] * skl + 32 * (JJ))))
+#define QSA_NAX_LOAD_V(R, ID) (*(const device vec<bfloat, 8>*)(vb + (krow[(R)] * svl + 16 * (ID))))
+#endif
+
 #define QSA_NAX_STEP(IS_FULL) \
   do { \
-    uint krow[4]; \
-    UNROLL for (short r = 0; r < 4; ++r) { \
-      krow[r] = (IS_FULL) ? uint(nrow_b[r] * 4 + (fm & 3)) : uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1)); \
-    } \
+    QSA_NAX_SETUP_ROWS(IS_FULL); \
     int nvis[2]; \
     if (!(IS_FULL)) { \
       UNROLL for (short f = 0; f < 2; ++f) { \
@@ -253,10 +337,10 @@ if (full_steps > 0) {
     UNROLL for (short jj = 0; jj < TDH / 2; ++jj) { \
       const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj); \
       const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0); \
-      const vec<bfloat, 8> a0 = *(const device vec<bfloat, 8>*)(kb + (krow[0] * skl + 32 * jj)); \
-      const vec<bfloat, 8> a1 = *(const device vec<bfloat, 8>*)(kb + (krow[1] * skl + 32 * jj)); \
-      const vec<bfloat, 8> a2 = *(const device vec<bfloat, 8>*)(kb + (krow[2] * skl + 32 * jj)); \
-      const vec<bfloat, 8> a3 = *(const device vec<bfloat, 8>*)(kb + (krow[3] * skl + 32 * jj)); \
+      const vec<bfloat, 8> a0 = QSA_NAX_LOAD_K(0, jj); \
+      const vec<bfloat, 8> a1 = QSA_NAX_LOAD_K(1, jj); \
+      const vec<bfloat, 8> a2 = QSA_NAX_LOAD_K(2, jj); \
+      const vec<bfloat, 8> a3 = QSA_NAX_LOAD_K(3, jj); \
       UNROLL for (short j = 0; j < 4; ++j) { \
         qa_ct[j] = qa[j]; \
         qa_ct[4 + j] = qb[j]; \
@@ -352,8 +436,8 @@ if (full_steps > 0) {
         } \
       } \
       UNROLL for (short id = 0; id < TDH; id += 2) { \
-        const vec<bfloat, 8> ra = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f] * svl + 16 * id)); \
-        const vec<bfloat, 8> rb = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f + 1] * svl + 16 * id)); \
+        const vec<bfloat, 8> ra = QSA_NAX_LOAD_V(2 * f, id); \
+        const vec<bfloat, 8> rb = QSA_NAX_LOAD_V(2 * f + 1, id); \
         UNROLL for (short j = 0; j < 4; ++j) { \
           vb_ct[j] = ra[j]; \
           vb_ct[4 + j] = rb[j]; \
@@ -395,6 +479,9 @@ for (int step = full_steps; step < nsteps; ++step) {
   QSA_NAX_STEP(0);
 }
 #undef QSA_NAX_STEP
+#undef QSA_NAX_SETUP_ROWS
+#undef QSA_NAX_LOAD_K
+#undef QSA_NAX_LOAD_V
 
 UNROLL for (short i = 0; i < 2; ++i) {
   if (i == 1 && !r1_ok) {

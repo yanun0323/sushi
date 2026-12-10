@@ -361,6 +361,17 @@ pub fn copyOwned(a: Arr) Error!Arr {
     return core.handle(try ops.contiguousCopy(x));
 }
 
+/// Copies `src` into pre-allocated Cooler tensor `dst` (same shape) in place on the GPU.
+pub fn copyInto(dst: Arr, src: Arr) Error!void {
+    if (!core.isOurs(dst)) return core.refusing("copyInto destination is not engine-owned", error.TensorUnsupported);
+    const td = try core.ready(dst);
+    const ts = try core.take(src);
+    defer core.release(ts);
+    try ops.settle(ts);
+    if (td.ndim != ts.ndim or td.size() != ts.size()) return error.TensorShape;
+    try ops.copyInto(td, ts);
+}
+
 pub fn contiguous(a: Arr) Error!Arr {
     const x = try core.take(a);
     defer core.release(x);

@@ -852,6 +852,26 @@ pub const Delta = struct {
         return cleared;
     }
 
+    /// Per-layer logical truncation to `first_page`: forgets ONLY pages `>= first_page` of `layer`,
+    /// leaving every other layer's index entries (including layers with different `page_tokens` and
+    /// higher page counts) completely untouched. Returns the delta index entries forgotten.
+    pub fn truncateLayer(self: *Delta, layer: u32, first_page: u32) u32 {
+        const s = self.store;
+        if (layer >= s.layers) return 0;
+        var cleared: u32 = 0;
+        var p = first_page;
+        while (p < self.hi_page) : (p += 1) {
+            const slot = &self.index[@as(usize, layer) * s.max_pages + p];
+            if (slot.* != 0) {
+                slot.* = 0;
+                cleared += 1;
+            }
+        }
+        self.dead_pages += cleared;
+        if (self.base != null and self.base_limit > first_page) self.base_limit = first_page;
+        return cleared;
+    }
+
     /// Where `(layer, page)` can be read: this delta's own pages at or above `base_limit`, else the base's.
     pub fn locate(self: *const Delta, layer: u32, page: u32) ?Loc {
         const s = self.store;

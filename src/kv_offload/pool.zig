@@ -1,19 +1,21 @@
-//! The KV slab pool: one flat page-aligned buffer cut into `page_bytes` slabs, a global exact-LRU over every
-//! offloaded layer and request, and the pins that keep a slab off the evictor.
+//! The KV slab pool: one flat page-aligned buffer cut into `page_bytes` slabs, a global scan/loop-resistant
+//! SLRU (`probation` + `protected` with frequency-gated promotion and adaptive MRU eviction under cyclic scans)
+//! over every offloaded layer and request, and the pins that keep a slab off the evictor.
 //!
 //! * One backing slice (`[]align(4096) u8`): host-allocated, or an external `MTLStorageModeShared` buffer's
 //!   memory, so a Metal kernel indexes `pool + slab_id * page_bytes` with no argument-buffer indirection.
 //! * Lookup is a power-of-2 open-addressed table (`>= 2 x n_slabs`, linear probe, backward-shift delete) and
-//!   recency is an intrusive doubly-linked list (`prev`/`next` slab indices). Nothing allocates after `init`.
+//!   recency is two intrusive doubly-linked lists (`probation` + `protected`, using `prev`/`next` slab indices).
+//!   Nothing allocates after `init`.
 //! * `pin_count` is atomic and `unpinSlab` is a lone atomic decrement: the GPU-completion observer never waits
 //!   on the pool mutex, so it cannot deadlock against an allocation that is waiting for a free slab. Pins are only
 //!   *taken* under the mutex, so the evictor's `pin_count == 0` check cannot race a new pin.
 //! * A slab is `free`, a `pinned_tail` frame (the per-`(req_slot, layer)` sink/active/verify page, never evicted
-//!   and not in the LRU), `filling` (a read is landing in it), `resident`, or `soft_pinned` (resident but off
+//!   and not in either tier), `filling` (a read is landing in it), `resident`, or `soft_pinned` (resident but off
 //!   the evictor, e.g. a pinned sink page). A dirty page (sealed, not yet on SSD) is never evicted: the flush path
 //!   writes it first, so eviction itself never writes.
 //! * Invalidation (`invalidateFromPage`, `invalidateRequest`) unhashes the slab at once; a still-pinned one is
-//!   marked `stale` and goes to the LRU tail, where the evictor takes it the moment its pins drain.
+//!   marked `stale` and goes to `prob_tail`, where the evictor takes it the moment its pins drain.
 //! Admission (`minRequiredSlabs`) guarantees the evictor always finds an unpinned victim.
 //! MLX-free and arch-free.
 
@@ -25,12 +27,16 @@ pub const SlabId = types.SlabId;
 pub const invalid_slab = types.invalid_slab;
 
 pub const State = enum(u8) { free, pinned_tail, filling, resident, soft_pinned };
+pub const Tier = enum(u8) { none, probation, protected };
 
 const nil: u32 = std.math.maxInt(u32);
+const max_hit_count: u8 = 4;
+const scan_trigger: u32 = 8;
+const age_stride: u32 = 2;
 
 pub const Slab = struct {
     key: PageKey = .{ .req_slot = 0, .layer = 0, .req_gen = 0, .page_id = 0 },
-    /// LRU list links (free list uses `next` only).
+    /// Tier list links (`probation` or `protected`; free list uses `next` only).
     prev: u32 = nil,
     next: u32 = nil,
     /// Dirty-queue links.
@@ -38,11 +44,17 @@ pub const Slab = struct {
     dnext: u32 = nil,
     pin_count: std.atomic.Value(u16) = .init(0),
     state: State = .free,
+    tier: Tier = .none,
+    /// Saturating reuse frequency (`0..max_hit_count`), gently decayed by the O(1) clock hand.
+    hit_count: u8 = 0,
     /// Sealed page whose bytes are not yet on SSD: never evicted.
     dirty: bool = false,
     /// Unhashed by an invalidation while still pinned: evictable the moment pins drain, never found by `lookupPin`.
     stale: bool = false,
-    in_lru: bool = false,
+    /// Loaded speculatively by P1 prefetch and not yet consumed by a P0 demand access.
+    prefetched: bool = false,
+    /// Sealed from a tail frame (e.g. prefill write) and not yet read by a demand access.
+    sealed: bool = false,
     in_dirty: bool = false,
     in_hash: bool = false,
 };
@@ -80,6 +92,10 @@ pub const Census = struct {
     dirty: u32 = 0,
     pinned: u32 = 0,
     stale: u32 = 0,
+    prot_n: u32 = 0,
+    prob_n: u32 = 0,
+    prot_cap: u32 = 0,
+    scan_mode: bool = false,
 };
 
 pub const Pool = struct {
@@ -92,16 +108,33 @@ pub const Pool = struct {
     table: []u32,
     mask: usize,
     mu: std.Io.Mutex = .init,
-    lru_head: u32 = nil,
-    lru_tail: u32 = nil,
+    prob_head: u32 = nil,
+    prob_tail: u32 = nil,
+    prob_n: u32 = 0,
+    prob_cap: u32 = 0,
+    /// O(1) cursor into `probation` for MRU eviction across batched pinned misses.
+    prob_cursor: u32 = nil,
+    prot_head: u32 = nil,
+    prot_tail: u32 = nil,
+    prot_n: u32 = 0,
+    prot_cap: u32 = 0,
     free_head: u32 = nil,
     dirty_head: u32 = nil,
     dirty_tail: u32 = nil,
-    /// Slabs on the free list / in the dirty queue (kept in step with the lists; `verify` checks them).
+    /// Slabs on the free list / dirty queue / stale / unread-sealed (kept in step with the lists; `verify` checks them).
     free_n: u32 = 0,
     dirty_n: u32 = 0,
+    stale_n: u32 = 0,
+    sealed_n: u32 = 0,
     /// Dirty pages popped by `takeDirty*` and not yet through `finishFlush`.
     flushing_n: u32 = 0,
+    /// Adaptive scan/loop-thrash detector: switches probation victim selection from LRU to MRU under cyclic overflow.
+    consecutive_evicts: u32 = 0,
+    consecutive_hits: u32 = 0,
+    scan_mode: bool = false,
+    /// O(1) incremental clock-hand aging over `0..n_slabs`.
+    age_ops: u32 = 0,
+    age_hand: u32 = 0,
     counters: Counters = .{},
 
     /// Plan §4.1 static admission bound (`PageGeometry.requiredSlabs`): pool size at which the evictor can never
@@ -136,6 +169,11 @@ pub const Pool = struct {
         const table_len = std.math.ceilPowerOfTwo(usize, @as(usize, n) * 2) catch return error.InvalidGeometry;
         const table = try gpa.alloc(u32, table_len);
         @memset(table, nil);
+        const prob_cap: u32 = if (n < 32)
+            @max(@as(u32, 1), n - n / 2)
+        else
+            @min(n, @max(@as(u32, @intCast(@as(u64, n) * 15 / 100)), 32));
+        const prot_cap: u32 = n - prob_cap;
         var p: Pool = .{
             .gpa = gpa,
             .backing = backing,
@@ -145,6 +183,8 @@ pub const Pool = struct {
             .slabs = slabs,
             .table = table,
             .mask = table_len - 1,
+            .prob_cap = prob_cap,
+            .prot_cap = prot_cap,
         };
         for (slabs, 0..) |*s, i| {
             s.* = .{};
@@ -237,40 +277,161 @@ pub const Pool = struct {
 
     // ---------------------------------------------------------------- lists
 
-    fn lruUnlink(self: *Pool, id: u32) void {
+    const EvictKind = enum(u8) { demand, prefill, prefetch };
+
+    fn useMru(self: *const Pool) bool {
+        if (self.n_slabs < 32) return false;
+        if (self.prot_n == 0) return self.scan_mode or self.consecutive_evicts >= scan_trigger;
+        // While `protected` is growing (`0 < prot_n < prot_cap`), stay in exact LRU for normal
+        // decode miss bursts, only engaging transient MRU on a large unbroken burst (`>= 64`)
+        // so a massive working-set shift does not Belady-wipe itself on Round 0.
+        if (self.prot_n < self.prot_cap) return self.consecutive_evicts >= 64;
+        return self.scan_mode or self.consecutive_evicts >= @max(self.prob_cap, scan_trigger);
+    }
+
+    fn tierUnlink(self: *Pool, id: u32) void {
         const s = &self.slabs[id];
-        if (!s.in_lru) return;
-        if (s.prev != nil) self.slabs[s.prev].next = s.next else self.lru_head = s.next;
-        if (s.next != nil) self.slabs[s.next].prev = s.prev else self.lru_tail = s.prev;
+        switch (s.tier) {
+            .none => return,
+            .probation => {
+                if (self.prob_cursor == id) self.prob_cursor = s.next;
+                if (s.prev != nil) self.slabs[s.prev].next = s.next else self.prob_head = s.next;
+                if (s.next != nil) self.slabs[s.next].prev = s.prev else self.prob_tail = s.prev;
+                self.prob_n -= 1;
+            },
+            .protected => {
+                if (s.prev != nil) self.slabs[s.prev].next = s.next else self.prot_head = s.next;
+                if (s.next != nil) self.slabs[s.next].prev = s.prev else self.prot_tail = s.prev;
+                self.prot_n -= 1;
+            },
+        }
         s.prev = nil;
         s.next = nil;
-        s.in_lru = false;
+        s.tier = .none;
     }
 
-    fn lruPushHead(self: *Pool, id: u32) void {
+    fn probPushHead(self: *Pool, id: u32) void {
         const s = &self.slabs[id];
-        std.debug.assert(!s.in_lru);
+        std.debug.assert(s.tier == .none);
         s.prev = nil;
-        s.next = self.lru_head;
-        if (self.lru_head != nil) self.slabs[self.lru_head].prev = id else self.lru_tail = id;
-        self.lru_head = id;
-        s.in_lru = true;
+        s.next = self.prob_head;
+        if (self.prob_head != nil) self.slabs[self.prob_head].prev = id else self.prob_tail = id;
+        self.prob_head = id;
+        s.tier = .probation;
+        self.prob_n += 1;
     }
 
-    fn lruPushTail(self: *Pool, id: u32) void {
+    fn probPushTail(self: *Pool, id: u32) void {
         const s = &self.slabs[id];
-        std.debug.assert(!s.in_lru);
+        std.debug.assert(s.tier == .none);
         s.next = nil;
-        s.prev = self.lru_tail;
-        if (self.lru_tail != nil) self.slabs[self.lru_tail].next = id else self.lru_head = id;
-        self.lru_tail = id;
-        s.in_lru = true;
+        s.prev = self.prob_tail;
+        if (self.prob_tail != nil) self.slabs[self.prob_tail].next = id else self.prob_head = id;
+        self.prob_tail = id;
+        s.tier = .probation;
+        self.prob_n += 1;
     }
 
-    fn touch(self: *Pool, id: u32) void {
-        if (!self.slabs[id].in_lru or self.lru_head == id) return;
-        self.lruUnlink(id);
-        self.lruPushHead(id);
+    fn protPushHead(self: *Pool, id: u32) void {
+        const s = &self.slabs[id];
+        std.debug.assert(s.tier == .none);
+        s.prev = nil;
+        s.next = self.prot_head;
+        if (self.prot_head != nil) self.slabs[self.prot_head].prev = id else self.prot_tail = id;
+        self.prot_head = id;
+        s.tier = .protected;
+        self.prot_n += 1;
+    }
+
+    /// O(1) incremental clock-hand aging: gently decays `hit_count` across the pool so working-set shifts
+    /// reclaim unreferenced `protected` and `probation` pages while actively cyclic pages stay hot.
+    fn ageStep(self: *Pool) void {
+        self.age_ops += 1;
+        if (self.age_ops < age_stride) return;
+        self.age_ops = 0;
+        const id = self.age_hand;
+        self.age_hand = if (id + 1 < self.n_slabs) id + 1 else 0;
+        const s = &self.slabs[id];
+        if (s.tier == .none or s.stale) return;
+        if (s.prefetched and s.pin_count.load(.acquire) == 0) s.prefetched = false;
+        if (s.hit_count == 0) return;
+        // When `protected` still has empty capacity and we are not in a miss burst, do not needlessly
+        // decay or demote warm working-set pages out of `protected`.
+        if (self.prot_n < self.prot_cap and self.consecutive_evicts < scan_trigger) return;
+        s.hit_count -= 1;
+        if (s.hit_count == 0) {
+            self.tierUnlink(id);
+            if (self.useMru()) self.probPushHead(id) else self.probPushTail(id);
+        }
+    }
+
+    fn touchOnHit(self: *Pool, id: u32) void {
+        const s = &self.slabs[id];
+        if (s.tier == .none) return;
+        if (s.sealed) {
+            s.sealed = false;
+            self.sealed_n -= 1;
+        }
+        if (s.prefetched) {
+            // First P0 demand use of a P1-prefetched page: clear the prefetch tag without inflating
+            // frequency so speculative cold pages do not displace genuinely reused working-set pages.
+            s.prefetched = false;
+            return;
+        }
+        s.hit_count = if (s.hit_count == 0) 2 else @min(s.hit_count + 1, max_hit_count);
+        if (s.tier == .protected) {
+            if (self.prot_head != id) {
+                self.tierUnlink(id);
+                self.protPushHead(id);
+            }
+            return;
+        }
+        if (self.prot_cap > 0) {
+            if (self.prot_n < self.prot_cap) {
+                self.tierUnlink(id);
+                self.protPushHead(id);
+                return;
+            }
+            // True SLRU: unconditionally promote a 2nd-touch probation page to `prot_head`,
+            // demoting the least-recently-used `prot_tail` slab into `probation`.
+            if (self.prot_tail != nil) {
+                const tail_id = self.prot_tail;
+                self.tierUnlink(tail_id);
+                if (self.useMru()) {
+                    // Cyclic scan mode (`prob_head` is the MRU victim): keep still-hot demoted pages
+                    // at `prob_tail` (without resurrecting already-aged `hit_count == 0` pages!).
+                    const h = @min(self.slabs[tail_id].hit_count, 2);
+                    self.slabs[tail_id].hit_count = h;
+                    if (h == 0) self.probPushHead(tail_id) else self.probPushTail(tail_id);
+                } else {
+                    // Normal SLRU (`prob_tail` is the LRU victim): demote stale `prot_tail` to
+                    // `prob_tail` (`hit_count = 0`) so it is evicted ahead of freshly-fetched
+                    // `probation` pages waiting for Round 2 promotion.
+                    self.slabs[tail_id].hit_count = 0;
+                    self.probPushTail(tail_id);
+                }
+                self.tierUnlink(id);
+                self.protPushHead(id);
+                return;
+            }
+        }
+        // Remains in probation with hit_count >= 2 (protected from hit_count == 0 eviction).
+        if (self.useMru()) {
+            if (self.prob_head == id and self.stale_n == 0 and self.prob_n > 1) {
+                self.tierUnlink(id);
+                self.probPushTail(id);
+            }
+        } else if (self.prob_head != id) {
+            self.tierUnlink(id);
+            self.probPushHead(id);
+        }
+    }
+
+    fn noteHit(self: *Pool) void {
+        self.consecutive_evicts = 0;
+        self.consecutive_hits +|= 1;
+        if (self.consecutive_hits >= self.n_slabs) self.scan_mode = false;
+        self.prob_cursor = nil;
     }
 
     fn dirtyUnlink(self: *Pool, id: u32) void {
@@ -309,11 +470,20 @@ pub const Pool = struct {
     fn freeSlab(self: *Pool, id: u32) void {
         const s = &self.slabs[id];
         self.unhash(id);
-        self.lruUnlink(id);
+        self.tierUnlink(id);
         self.dirtyUnlink(id);
+        if (s.stale) {
+            s.stale = false;
+            self.stale_n -= 1;
+        }
+        if (s.sealed) {
+            s.sealed = false;
+            self.sealed_n -= 1;
+        }
         s.state = .free;
         s.dirty = false;
-        s.stale = false;
+        s.hit_count = 0;
+        s.prefetched = false;
         s.pin_count.store(0, .monotonic);
         s.prev = nil;
         s.next = self.free_head;
@@ -321,8 +491,39 @@ pub const Pool = struct {
         self.free_n += 1;
     }
 
-    /// A slab for a new page: the free list first, else the least-recently-used evictable one.
-    fn takeSlab(self: *Pool, evicted: *?PageKey) Error!u32 {
+    fn evictVictim(self: *Pool, cur: u32, evicted: *?PageKey, kind: EvictKind) u32 {
+        const s = &self.slabs[cur];
+        const was_sealed = s.sealed;
+        if (was_sealed) {
+            s.sealed = false;
+            self.sealed_n -= 1;
+        }
+        evicted.* = s.key;
+        self.unhash(cur);
+        self.tierUnlink(cur);
+        self.counters.evictions += 1;
+        // Only demand decode evictions of live non-sealed pages advance scan/loop detection.
+        // Prefill (`acquireNoPromote` / `allocTail`) and speculative P1 prefetch never latch `scan_mode`.
+        if (kind == .demand and !was_sealed) {
+            self.consecutive_hits = 0;
+            self.consecutive_evicts +|= 1;
+            const latch_trig: u32 = if (self.prot_n == 0) scan_trigger else @max(self.prob_cap, scan_trigger);
+            if (self.n_slabs >= 32 and (self.prot_n == 0 or self.prot_n >= self.prot_cap) and self.consecutive_evicts >= latch_trig) {
+                self.scan_mode = true;
+            }
+        }
+        s.state = .free;
+        s.hit_count = 0;
+        s.prefetched = false;
+        return cur;
+    }
+
+    /// A slab for a new page: free list first, then unpinned stale slabs, then unread sealed pages
+    /// oldest-first, then `probation` (exact LRU normally, MRU under cyclic scan overflow for `.demand`),
+    /// and finally `protected` fallback for `.demand`/`.prefill`.
+    /// For `.prefetch`, `hint_layer` prevents a layer's micro-batches from evicting each other while
+    /// strictly refusing to evict demand-fetched (`!sealed and !prefetched`) or `protected` pages.
+    fn takeSlab(self: *Pool, evicted: *?PageKey, kind: EvictKind, hint_layer: u8) Error!u32 {
         if (self.free_head != nil) {
             const id = self.free_head;
             self.free_head = self.slabs[id].next;
@@ -330,25 +531,131 @@ pub const Pool = struct {
             self.free_n -= 1;
             return id;
         }
-        var cur = self.lru_tail;
-        while (cur != nil) : (cur = self.slabs[cur].prev) {
-            const s = &self.slabs[cur];
-            if (s.pin_count.load(.acquire) != 0) continue;
-            if (s.stale) {
-                self.lruUnlink(cur);
+        if (self.stale_n > 0) {
+            var cur = self.prob_tail;
+            while (cur != nil) : (cur = self.slabs[cur].prev) {
+                const s = &self.slabs[cur];
+                if (!s.stale) continue;
+                if (s.pin_count.load(.acquire) != 0) continue;
+                self.tierUnlink(cur);
                 s.stale = false;
+                self.stale_n -= 1;
+                if (s.sealed) {
+                    s.sealed = false;
+                    self.sealed_n -= 1;
+                }
                 s.state = .free;
                 s.dirty = false;
+                s.hit_count = 0;
+                s.prefetched = false;
                 return cur;
             }
-            if (s.state != .resident or s.dirty) continue;
-            evicted.* = s.key;
-            self.unhash(cur);
-            self.lruUnlink(cur);
-            self.counters.evictions += 1;
-            s.state = .free;
-            return cur;
         }
+        // Evict unread sealed pages (e.g. prefill residue) oldest-first from `prob_tail` before
+        // touching fetched decode pages, so prefill retains a clean sliding tail and decode
+        // transitions cleanly into steady-state SLRU on Round 1.
+        if (self.sealed_n > 0) {
+            var cur = self.prob_tail;
+            while (cur != nil) : (cur = self.slabs[cur].prev) {
+                const s = &self.slabs[cur];
+                if (!s.sealed or s.stale or s.state != .resident or s.dirty) continue;
+                if (s.pin_count.load(.acquire) != 0) continue;
+                return self.evictVictim(cur, evicted, kind);
+            }
+        }
+        if (kind == .prefetch) {
+            // Speculative P1 prefetch: after `free`/`stale`/`sealed`, evict from `prob_tail` (oldest
+            // probation slab first, preferring `hit_count == 0`, skipping same-layer in-flight `prefetched`
+            // slabs so micro-batches never evict each other). NEVER evicts `protected`!
+            var best_id: u32 = nil;
+            var best_hits: u8 = std.math.maxInt(u8);
+            var cur = self.prob_tail;
+            while (cur != nil) : (cur = self.slabs[cur].prev) {
+                const s = &self.slabs[cur];
+                if (s.stale or s.state != .resident or s.dirty) continue;
+                if (s.prefetched and s.key.layer == hint_layer) continue;
+                if (s.pin_count.load(.acquire) != 0) continue;
+                if (s.hit_count == 0) return self.evictVictim(cur, evicted, .prefetch);
+                if (s.hit_count < best_hits) {
+                    best_hits = s.hit_count;
+                    best_id = cur;
+                }
+            }
+            if (best_id != nil) return self.evictVictim(best_id, evicted, .prefetch);
+            return error.PoolExhausted;
+        }
+        if (kind == .demand and self.useMru()) {
+            // Fast O(1) MRU check at prob_head for single-page sequential cyclic scans.
+            if (self.prob_head != nil) {
+                const head = self.prob_head;
+                const sh = &self.slabs[head];
+                if (!sh.stale and sh.state == .resident and !sh.dirty and sh.hit_count == 0 and sh.pin_count.load(.acquire) == 0) {
+                    return self.evictVictim(head, evicted, .demand);
+                }
+            }
+            // Batched scan walk starting from O(1) cursor (skips pinned batches once per layer).
+            var best_id: u32 = nil;
+            var best_hits: u8 = std.math.maxInt(u8);
+            const start = if (self.prob_cursor != nil) self.prob_cursor else self.prob_head;
+            var cur = start;
+            var wrapped = false;
+            while (cur != nil) {
+                const s = &self.slabs[cur];
+                const next = s.next;
+                if (!s.stale and s.state == .resident and !s.dirty and s.pin_count.load(.acquire) == 0) {
+                    if (s.hit_count == 0) {
+                        self.prob_cursor = next;
+                        return self.evictVictim(cur, evicted, .demand);
+                    }
+                    if (s.hit_count < best_hits) {
+                        best_hits = s.hit_count;
+                        best_id = cur;
+                    }
+                }
+                cur = next;
+                if (cur == nil and !wrapped and start != self.prob_head) {
+                    wrapped = true;
+                    cur = self.prob_head;
+                } else if (wrapped and cur == start) {
+                    break;
+                }
+            }
+            if (best_id != nil) {
+                self.prob_cursor = self.slabs[best_id].next;
+                return self.evictVictim(best_id, evicted, .demand);
+            }
+        } else {
+            // Exact LRU walk on probation, preferring hit_count == 0 first, else lowest hit_count.
+            var best_id: u32 = nil;
+            var best_hits: u8 = std.math.maxInt(u8);
+            var cur = self.prob_tail;
+            while (cur != nil) : (cur = self.slabs[cur].prev) {
+                const s = &self.slabs[cur];
+                if (s.stale or s.state != .resident or s.dirty) continue;
+                if (s.pin_count.load(.acquire) != 0) continue;
+                if (s.hit_count == 0) return self.evictVictim(cur, evicted, kind);
+                if (s.hit_count < best_hits) {
+                    best_hits = s.hit_count;
+                    best_id = cur;
+                }
+            }
+            if (best_id != nil) return self.evictVictim(best_id, evicted, kind);
+        }
+        // Protected fallback (only if probation has zero evictable slabs).
+        var best_id: u32 = nil;
+        var best_hits: u8 = std.math.maxInt(u8);
+        var cur = self.prot_tail;
+        while (cur != nil) : (cur = self.slabs[cur].prev) {
+            const s = &self.slabs[cur];
+            if (s.stale or s.state != .resident or s.dirty) continue;
+            if (s.pin_count.load(.acquire) != 0) continue;
+            if (s.hit_count == 0) return self.evictVictim(cur, evicted, kind);
+            if (s.hit_count < best_hits) {
+                best_hits = s.hit_count;
+                best_id = cur;
+            }
+        }
+        if (best_id != nil) return self.evictVictim(best_id, evicted, kind);
         return error.PoolExhausted;
     }
 
@@ -358,6 +665,9 @@ pub const Pool = struct {
         s.state = state;
         s.dirty = false;
         s.stale = false;
+        s.hit_count = 0;
+        s.prefetched = false;
+        s.sealed = false;
         s.pin_count.store(1, .monotonic);
         self.tableInsert(id);
     }
@@ -368,33 +678,161 @@ pub const Pool = struct {
     pub fn lookupPin(self: *Pool, key: PageKey) ?SlabId {
         self.lock();
         defer self.unlock();
+        self.ageStep();
         const pos = self.tableFind(key) orelse return null;
         const id = self.table[pos];
         const s = &self.slabs[id];
         if (s.state == .filling) return null;
         _ = s.pin_count.fetchAdd(1, .acq_rel);
-        self.touch(id);
+        self.noteHit();
+        self.touchOnHit(id);
         self.counters.hits += 1;
         return id;
     }
 
-    /// Pins the page's slab, claiming one (evicting the exact-LRU victim) when it is absent. A miss comes back in
-    /// state `filling`: read the page into `slabBytes(slab)`, then `fillDone`.
+    /// Pins the page's slab if it is resident without aging, promoting to `protected`, or bumping `hit_count`
+    /// (used for prefill/diagnostic lookups that must not displace the active decode working set).
+    pub fn lookupPinNoPromote(self: *Pool, key: PageKey) ?SlabId {
+        self.lock();
+        defer self.unlock();
+        const pos = self.tableFind(key) orelse return null;
+        const id = self.table[pos];
+        const s = &self.slabs[id];
+        if (s.state == .filling) return null;
+        _ = s.pin_count.fetchAdd(1, .acq_rel);
+        self.counters.hits += 1;
+        return id;
+    }
+
+    /// Fast resident check without pinning or modifying tier/frequency state (used by P1 prefetch filtering).
+    pub fn isResident(self: *Pool, key: PageKey) bool {
+        self.lock();
+        defer self.unlock();
+        const pos = self.tableFind(key) orelse return false;
+        return self.slabs[self.table[pos]].state != .filling;
+    }
+
+    /// Pins the page's slab, claiming one when it is absent. A miss comes back in state `filling` inside
+    /// `probation` (`hit_count = 0`): read the page into `slabBytes(slab)`, then `fillDone`.
     pub fn acquire(self: *Pool, key: PageKey) Error!Acquired {
+        self.lock();
+        defer self.unlock();
+        self.ageStep();
+        if (self.tableFind(key)) |pos| {
+            const id = self.table[pos];
+            const s = &self.slabs[id];
+            _ = s.pin_count.fetchAdd(1, .acq_rel);
+            self.noteHit();
+            self.touchOnHit(id);
+            self.counters.hits += 1;
+            return .{ .slab = id, .hit = true, .filling = s.state == .filling };
+        }
+        var evicted: ?PageKey = null;
+        const id = try self.takeSlab(&evicted, .demand, key.layer);
+        self.arm(id, key, .filling);
+        self.probPushHead(id);
+        self.counters.misses += 1;
+        return .{ .slab = id, .hit = false, .evicted = evicted };
+    }
+
+    /// Prefill acquisition: hits do NOT promote `probation -> protected`, bump `hit_count`, or clear `sealed`;
+    /// misses enter `probation` as `sealed = true, hit_count = 0` without latching `scan_mode`, so multi-chunk
+    /// prefill reads never clog `protected` or trigger MRU thrashing ahead of decode.
+    pub fn acquireNoPromote(self: *Pool, key: PageKey) Error!Acquired {
         self.lock();
         defer self.unlock();
         if (self.tableFind(key)) |pos| {
             const id = self.table[pos];
             const s = &self.slabs[id];
             _ = s.pin_count.fetchAdd(1, .acq_rel);
-            self.touch(id);
             self.counters.hits += 1;
             return .{ .slab = id, .hit = true, .filling = s.state == .filling };
         }
         var evicted: ?PageKey = null;
-        const id = try self.takeSlab(&evicted);
+        const id = try self.takeSlab(&evicted, .prefill, key.layer);
         self.arm(id, key, .filling);
-        self.lruPushHead(id);
+        self.slabs[id].sealed = true;
+        self.sealed_n += 1;
+        self.probPushHead(id);
+        self.counters.misses += 1;
+        return .{ .slab = id, .hit = false, .evicted = evicted };
+    }
+
+    /// Promotes already-resident pages of `(req_slot, req_gen, layer)` into `protected` up to `prot_cap`
+    /// under a single mutex hold (zero I/O, `< 5 us` for 512 pages). Used to keep the final prefill tile's
+    /// hot sink/needle/tail pages warm across prefill chunks into Decode Round 1.
+    pub fn promoteResidentBatch(self: *Pool, req_slot: u8, req_gen: u32, layer: u8, pages: []const u32) u32 {
+        self.lock();
+        defer self.unlock();
+        var promoted: u32 = 0;
+        for (pages) |page| {
+            const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = page };
+            const pos = self.tableFind(key) orelse continue;
+            const id = self.table[pos];
+            const s = &self.slabs[id];
+            if (s.state == .filling or s.stale or s.tier == .none) continue;
+            if (s.sealed) {
+                s.sealed = false;
+                self.sealed_n -= 1;
+            }
+            s.prefetched = false;
+            if (s.hit_count < 2) s.hit_count = 2;
+            if (s.tier == .protected) {
+                if (self.prot_head != id) {
+                    self.tierUnlink(id);
+                    self.protPushHead(id);
+                }
+                promoted += 1;
+                continue;
+            }
+            if (self.prot_cap > 0 and self.prot_n < self.prot_cap) {
+                self.tierUnlink(id);
+                self.protPushHead(id);
+                if (self.prot_n < self.prot_cap) self.scan_mode = false;
+                promoted += 1;
+            }
+        }
+        return promoted;
+    }
+
+    /// Demotes all `protected` slabs back to `probation` (`hit_count = 0`) so a new decode phase starts clean.
+    pub fn demoteAllToProbation(self: *Pool) void {
+        self.lock();
+        defer self.unlock();
+        while (self.prot_tail != nil) {
+            const id = self.prot_tail;
+            self.tierUnlink(id);
+            self.slabs[id].hit_count = 0;
+            self.probPushTail(id);
+        }
+        var cur = self.prob_head;
+        while (cur != nil) : (cur = self.slabs[cur].next) {
+            self.slabs[cur].hit_count = 0;
+        }
+        self.consecutive_evicts = 0;
+        self.consecutive_hits = 0;
+        self.scan_mode = false;
+        self.prob_cursor = nil;
+    }
+
+    /// Speculative P1 prefetch acquisition: inserts misses into `probation` with `hit_count = 0` and
+    /// `prefetched = true`, never evicting `protected` or proven-hot pages, and never inflating frequency
+    /// on already-resident hits.
+    pub fn acquirePrefetch(self: *Pool, key: PageKey) Error!Acquired {
+        self.lock();
+        defer self.unlock();
+        if (self.tableFind(key)) |pos| {
+            const id = self.table[pos];
+            const s = &self.slabs[id];
+            _ = s.pin_count.fetchAdd(1, .acq_rel);
+            self.counters.hits += 1;
+            return .{ .slab = id, .hit = true, .filling = s.state == .filling };
+        }
+        var evicted: ?PageKey = null;
+        const id = try self.takeSlab(&evicted, .prefetch, key.layer);
+        self.arm(id, key, .filling);
+        self.slabs[id].prefetched = true;
+        self.probPushHead(id);
         self.counters.misses += 1;
         return .{ .slab = id, .hit = false, .evicted = evicted };
     }
@@ -418,7 +856,9 @@ pub const Pool = struct {
             self.freeSlab(id);
             return;
         }
-        // Other waiters hold pins: unhash so nobody new finds it, and let the evictor take it after they leave.
+        // Other waiters hold pins: unhash and mark stale/resident so waiters stop spinning and notice the failure,
+        // and let the evictor reclaim the slab once every waiter releases its pin.
+        s.state = .resident;
         self.dropLocked(id);
         _ = s.pin_count.fetchSub(1, .acq_rel);
     }
@@ -475,7 +915,7 @@ pub const Pool = struct {
         self.lock();
         defer self.unlock();
         var evicted: ?PageKey = null;
-        const id = try self.takeSlab(&evicted);
+        const id = try self.takeSlab(&evicted, .prefill, key.layer);
         self.arm(id, key, .pinned_tail);
         return id;
     }
@@ -489,7 +929,13 @@ pub const Pool = struct {
         std.debug.assert(s.state == .pinned_tail);
         s.state = .resident;
         s.dirty = true;
-        self.lruPushHead(id);
+        s.hit_count = 0;
+        s.prefetched = false;
+        if (!s.sealed) {
+            s.sealed = true;
+            self.sealed_n += 1;
+        }
+        self.probPushHead(id);
         self.dirtyPushTail(id);
         const prev = s.pin_count.fetchSub(1, .acq_rel);
         std.debug.assert(prev > 0);
@@ -598,7 +1044,7 @@ pub const Pool = struct {
 
     // ---------------------------------------------------------------- invalidation
 
-    /// Unhashes a slab that must no longer be found. Free if unpinned, else stale at the LRU tail.
+    /// Unhashes a slab that must no longer be found. Free if unpinned, else stale at `prob_tail`.
     fn dropLocked(self: *Pool, id: u32) void {
         const s = &self.slabs[id];
         self.unhash(id);
@@ -608,9 +1054,18 @@ pub const Pool = struct {
             self.freeSlab(id);
             return;
         }
-        s.stale = true;
-        self.lruUnlink(id);
-        self.lruPushTail(id);
+        if (!s.stale) {
+            s.stale = true;
+            self.stale_n += 1;
+        }
+        if (s.sealed) {
+            s.sealed = false;
+            self.sealed_n -= 1;
+        }
+        s.hit_count = 0;
+        s.prefetched = false;
+        self.tierUnlink(id);
+        self.probPushTail(id);
     }
 
     /// Drops every page of `(req_slot, req_gen)` with `page_id >= first_page` (a rollback or truncation). Pinned
@@ -619,27 +1074,44 @@ pub const Pool = struct {
     pub fn invalidateFromPage(self: *Pool, req_slot: u8, req_gen: u32, first_page: u32) u32 {
         self.lock();
         defer self.unlock();
-        return self.invalidateLocked(req_slot, req_gen, first_page, false);
+        return self.invalidateLocked(req_slot, req_gen, null, first_page, false);
+    }
+
+    /// Per-layer variant of `invalidateFromPage`: drops ONLY pages of `(req_slot, req_gen, layer)` with
+    /// `page_id >= first_page`, leaving every other layer on `(req_slot, req_gen)` untouched.
+    pub fn invalidateFromPageLayer(self: *Pool, req_slot: u8, req_gen: u32, layer: u8, first_page: u32) u32 {
+        self.lock();
+        defer self.unlock();
+        return self.invalidateLocked(req_slot, req_gen, layer, first_page, false);
     }
 
     /// Drops every page of `(req_slot, req_gen)`, tail frames included (request end, or a bumped generation).
     pub fn invalidateRequest(self: *Pool, req_slot: u8, req_gen: u32) u32 {
         self.lock();
         defer self.unlock();
-        return self.invalidateLocked(req_slot, req_gen, 0, true);
+        const n = self.invalidateLocked(req_slot, req_gen, null, 0, true);
+        if (self.prot_n < self.prot_cap) {
+            self.scan_mode = false;
+            self.consecutive_evicts = 0;
+            self.consecutive_hits = 0;
+            self.prob_cursor = nil;
+        }
+        return n;
     }
 
-    fn invalidateLocked(self: *Pool, req_slot: u8, req_gen: u32, first_page: u32, tails: bool) u32 {
+    fn invalidateLocked(self: *Pool, req_slot: u8, req_gen: u32, layer_filter: ?u8, first_page: u32, tails: bool) u32 {
         var n: u32 = 0;
         for (self.slabs, 0..) |*s, i| {
             if (s.state == .free or s.stale) continue;
             if (s.key.req_slot != req_slot or s.key.req_gen != req_gen or s.key.page_id < first_page) continue;
+            if (layer_filter) |lf| {
+                if (s.key.layer != lf) continue;
+            }
             const id: u32 = @intCast(i);
             if (s.state == .pinned_tail) {
                 if (!tails) continue;
                 // The frame's own pin goes; a window pin keeps it stale until the GPU is done.
                 s.state = .resident;
-                s.stale = true;
                 _ = s.pin_count.fetchSub(1, .acq_rel);
                 self.unhash(id);
                 self.dirtyUnlink(id);
@@ -647,7 +1119,11 @@ pub const Pool = struct {
                 if (s.pin_count.load(.acquire) == 0) {
                     self.freeSlab(id);
                 } else {
-                    self.lruPushTail(id);
+                    s.stale = true;
+                    self.stale_n += 1;
+                    s.hit_count = 0;
+                    s.prefetched = false;
+                    self.probPushTail(id);
                 }
             } else {
                 self.dropLocked(id);
@@ -676,6 +1152,10 @@ pub const Pool = struct {
             if (s.stale) c.stale += 1;
             if (s.state != .free and s.pin_count.load(.acquire) > 0) c.pinned += 1;
         }
+        c.prot_n = self.prot_n;
+        c.prob_n = self.prob_n;
+        c.prot_cap = self.prot_cap;
+        c.scan_mode = self.scan_mode;
         return c;
     }
 
@@ -698,13 +1178,33 @@ pub const Pool = struct {
         }
         var in_hash_flag: u32 = 0;
         var free_n: u32 = 0;
+        var slab_prob_n: u32 = 0;
+        var slab_prot_n: u32 = 0;
+        var slab_stale_n: u32 = 0;
+        var slab_sealed_n: u32 = 0;
         for (self.slabs) |*s| {
             if (s.in_hash) in_hash_flag += 1;
             if (s.state == .free) free_n += 1;
-            if (s.state == .free and (s.in_hash or s.in_lru or s.in_dirty)) return error.FreeSlabLinked;
+            if (s.state == .free and (s.in_hash or s.tier != .none or s.in_dirty or s.stale or s.hit_count != 0 or s.prefetched or s.sealed)) return error.FreeSlabLinked;
+            if (s.state == .pinned_tail and s.tier != .none) return error.TailInTier;
             if (s.in_dirty and !s.dirty) return error.DirtyListMismatch;
+            if (s.stale) {
+                slab_stale_n += 1;
+                if (s.tier != .probation or s.in_hash or s.in_dirty or s.dirty or s.sealed) return error.StaleSlabInvariant;
+            }
+            if (s.sealed) {
+                slab_sealed_n += 1;
+                if (s.tier != .probation) return error.SealedTierInvariant;
+            }
+            switch (s.tier) {
+                .none => {},
+                .probation => slab_prob_n += 1,
+                .protected => slab_prot_n += 1,
+            }
         }
         if (hashed != in_hash_flag) return error.HashCountMismatch;
+        if (slab_stale_n != self.stale_n) return error.StaleCountMismatch;
+        if (slab_sealed_n != self.sealed_n) return error.SealedCountMismatch;
         var walk: u32 = 0;
         var cur = self.free_head;
         while (cur != nil) : (cur = self.slabs[cur].next) {
@@ -719,16 +1219,32 @@ pub const Pool = struct {
         var dcur = self.dirty_head;
         while (dcur != nil) : (dcur = self.slabs[dcur].dnext) dn += 1;
         if (dn != self.dirty_n) return error.DirtyCountMismatch;
-        var lru_n: u32 = 0;
-        cur = self.lru_head;
+        var walk_prob_n: u32 = 0;
+        var cursor_seen = (self.prob_cursor == nil);
+        cur = self.prob_head;
         var last: u32 = nil;
         while (cur != nil) : (cur = self.slabs[cur].next) {
-            if (self.slabs[cur].prev != last) return error.LruBackLink;
-            if (!self.slabs[cur].in_lru) return error.LruFlag;
+            if (self.slabs[cur].prev != last) return error.ProbBackLink;
+            if (self.slabs[cur].tier != .probation) return error.ProbTierFlag;
+            if (cur == self.prob_cursor) cursor_seen = true;
             last = cur;
-            lru_n += 1;
+            walk_prob_n += 1;
         }
-        if (last != self.lru_tail) return error.LruTail;
+        if (last != self.prob_tail) return error.ProbTail;
+        if (walk_prob_n != self.prob_n or walk_prob_n != slab_prob_n) return error.ProbCountMismatch;
+        if (!cursor_seen) return error.ProbCursorDangling;
+        var walk_prot_n: u32 = 0;
+        cur = self.prot_head;
+        last = nil;
+        while (cur != nil) : (cur = self.slabs[cur].next) {
+            if (self.slabs[cur].prev != last) return error.ProtBackLink;
+            if (self.slabs[cur].tier != .protected) return error.ProtTierFlag;
+            if (self.slabs[cur].stale) return error.ProtStale;
+            last = cur;
+            walk_prot_n += 1;
+        }
+        if (last != self.prot_tail) return error.ProtTail;
+        if (walk_prot_n != self.prot_n or walk_prot_n != slab_prot_n) return error.ProtCountMismatch;
     }
 };
 
@@ -1050,4 +1566,369 @@ test "pool: randomized acquire/invalidate/unpin stress agrees with a reference m
     }
     for (held.items) |s| p.unpinSlab(s);
     try p.verify();
+}
+
+test "pool: cyclic working set W=110 over N=100 avoids Belady thrashing (>= 85% hit rate)" {
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 100, .page_bytes = 4096 });
+    defer p.deinit();
+    const w: u32 = 110;
+    const rounds: u32 = 20;
+    var steady_hits: u64 = 0;
+    var steady_total: u64 = 0;
+    for (0..rounds) |r| {
+        for (0..w) |pg| {
+            const a = try p.acquire(pk(0, @intCast(pg % 11), 1, @intCast(pg)));
+            if (!a.hit) p.fillDone(a.slab);
+            p.unpinSlab(a.slab);
+            if (r >= 2) {
+                steady_total += 1;
+                if (a.hit) steady_hits += 1;
+            }
+        }
+        try p.verify();
+    }
+    const pct = steady_hits * 100 / steady_total;
+    try testing.expect(pct >= 85);
+}
+
+test "pool: cyclic 11-layer W=6820 over N=6553 achieves >= 85% hit rate (single-page and batched 2-window pinned)" {
+    // Part 1: 11-layer sparse decode working-set / pool ratio (W = 6,820, N = 6,553) single-page cycling.
+    {
+        var p = try Pool.init(testing.allocator, .{ .n_slabs = 6553, .page_bytes = 4096 });
+        defer p.deinit();
+        const layers: u32 = 11;
+        const per_layer: u32 = 620; // 11 * 620 = 6,820
+        var steady_hits: u64 = 0;
+        var steady_total: u64 = 0;
+        for (0..6) |r| {
+            for (0..layers) |l| {
+                for (0..per_layer) |pg| {
+                    const a = try p.acquire(pk(0, @intCast(l), 1, @intCast(pg)));
+                    if (!a.hit) p.fillDone(a.slab);
+                    p.unpinSlab(a.slab);
+                    if (r >= 2) {
+                        steady_total += 1;
+                        if (a.hit) steady_hits += 1;
+                    }
+                }
+            }
+        }
+        try p.verify();
+        const pct = steady_hits * 100 / steady_total;
+        try testing.expect(pct >= 85);
+    }
+    // Part 2: batched multi-layer decode pattern (620 pages pinned per layer, 2 overlapping GPU windows).
+    {
+        var p = try Pool.init(testing.allocator, .{ .n_slabs = 6553, .page_bytes = 4096 });
+        defer p.deinit();
+        const layers: u32 = 11;
+        const per_layer: u32 = 620;
+        var win_buf: [2][per_layer]SlabId = undefined;
+        var win_live = [2]bool{ false, false };
+        var win_idx: usize = 0;
+        var steady_hits: u64 = 0;
+        var steady_total: u64 = 0;
+        for (0..6) |r| {
+            for (0..layers) |l| {
+                if (win_live[win_idx]) {
+                    for (win_buf[win_idx]) |s| p.unpinSlab(s);
+                    win_live[win_idx] = false;
+                }
+                for (0..per_layer) |pg| {
+                    const a = try p.acquire(pk(0, @intCast(l), 1, @intCast(pg)));
+                    if (!a.hit) p.fillDone(a.slab);
+                    win_buf[win_idx][pg] = a.slab;
+                    if (r >= 2) {
+                        steady_total += 1;
+                        if (a.hit) steady_hits += 1;
+                    }
+                }
+                win_live[win_idx] = true;
+                win_idx ^= 1;
+            }
+        }
+        for (0..2) |w| {
+            if (win_live[w]) for (win_buf[w]) |s| p.unpinSlab(s);
+        }
+        try p.verify();
+        const pct = steady_hits * 100 / steady_total;
+        try testing.expect(pct >= 85);
+    }
+}
+
+test "pool: working-set shift adapts cleanly via incremental clock-hand aging" {
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 100, .page_bytes = 4096 });
+    defer p.deinit();
+    // Phase 1: heat up W_old = 110 pages for 10 rounds so protected + probation are full of hot W_old pages.
+    for (0..10) |_| {
+        for (0..110) |pg| {
+            const a = try p.acquire(pk(0, 0, 1, @intCast(pg)));
+            if (!a.hit) p.fillDone(a.slab);
+            p.unpinSlab(a.slab);
+        }
+    }
+    // Phase 2: shift completely to disjoint W_new = 95 pages (fits in N = 100).
+    var late_hits: u64 = 0;
+    var late_total: u64 = 0;
+    for (0..25) |r| {
+        for (1000..1095) |pg| {
+            const a = try p.acquire(pk(0, 0, 1, @intCast(pg)));
+            if (!a.hit) p.fillDone(a.slab);
+            p.unpinSlab(a.slab);
+            if (r >= 15) {
+                late_total += 1;
+                if (a.hit) late_hits += 1;
+            }
+        }
+    }
+    try p.verify();
+    try testing.expect(late_hits * 100 / late_total >= 95);
+}
+
+test "pool: P1 acquirePrefetch evicts probation oldest-first without touching protected or same-layer micro-batches" {
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 64, .page_bytes = 4096 });
+    defer p.deinit();
+    // Fill protected tier with 32 hot pages (prot_cap = 32 for n_slabs = 64).
+    for (0..32) |pg| {
+        const a = try p.acquire(pk(0, 0, 1, @intCast(pg)));
+        p.fillDone(a.slab);
+        p.unpinSlab(a.slab);
+        const h = p.lookupPin(pk(0, 0, 1, @intCast(pg))).?;
+        p.unpinSlab(h);
+    }
+    try testing.expectEqual(@as(u32, 32), p.prot_n);
+    // Fill remaining 32 probation slots with cold pages.
+    for (100..132) |pg| {
+        const a = try p.acquire(pk(0, 1, 1, @intCast(pg)));
+        p.fillDone(a.slab);
+        p.unpinSlab(a.slab);
+    }
+    // Two consecutive P1 micro-batches of 16 speculative pages each for layer 2 (32 total) evict
+    // probation slabs without touching protected or the first micro-batch.
+    for (0..2) |batch| {
+        var held_pf: [16]SlabId = undefined;
+        for (0..16) |i| {
+            const pg: u32 = @intCast(500 + batch * 16 + i);
+            const a = try p.acquirePrefetch(pk(0, 2, 1, pg));
+            try testing.expect(!a.hit);
+            p.fillDone(a.slab);
+            held_pf[i] = a.slab;
+        }
+        for (held_pf) |s| p.unpinSlab(s);
+    }
+    // A 3rd P1 micro-batch for the SAME layer 2 refuses (never self-cannibalizes layer 2 or evicts protected!).
+    try testing.expectError(error.PoolExhausted, p.acquirePrefetch(pk(0, 2, 1, 999)));
+    // All 32 protected hot pages and all 32 layer-2 prefetched pages remain 100% resident.
+    for (0..32) |pg| {
+        const s = p.lookupPin(pk(0, 0, 1, @intCast(pg))) orelse return error.ProtectedEvictedByPrefetch;
+        p.unpinSlab(s);
+    }
+    for (500..532) |pg| {
+        try testing.expect(p.isResident(pk(0, 2, 1, @intCast(pg))));
+    }
+    // P1 for a DIFFERENT layer (layer 3) CAN recycle an older-layer (layer 2) unconsumed prefetched slab.
+    const recycled = try p.acquirePrefetch(pk(0, 3, 1, 777));
+    try testing.expect(!recycled.hit);
+    try testing.expectEqual(@as(u8, 2), recycled.evicted.?.layer);
+    p.fillDone(recycled.slab);
+    p.unpinSlab(recycled.slab);
+    try p.verify();
+}
+
+test "pool: prefill sealTail residue transitions immediately to >= 85% cyclic decode hit rate" {
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 100, .page_bytes = 4096 });
+    defer p.deinit();
+    // Simulate a long prefill (300 sealed & flushed pages across 10 layers) filling probation with unread sealed pages.
+    var dirty_buf: [32]SlabId = undefined;
+    for (0..30) |pg| {
+        for (0..10) |l| {
+            const t = try p.allocTail(pk(0, @intCast(l), 1, @intCast(pg)));
+            p.sealTail(t);
+        }
+        while (true) {
+            const n = p.takeDirty(&dirty_buf);
+            if (n == 0) break;
+            for (dirty_buf[0..n]) |id| _ = p.finishFlush(id, true);
+        }
+    }
+    try testing.expectEqual(@as(u32, 100), p.sealed_n);
+    // Decode accesses 110 pages (11 per layer) in cycles: Round 0 evicts unread sealed pages,
+    // so Round 1+ hits >= 85% immediately instead of thrashing against sealed prefill residue.
+    var r1_hits: u64 = 0;
+    var steady_hits: u64 = 0;
+    var steady_total: u64 = 0;
+    for (0..6) |r| {
+        for (0..10) |l| {
+            for (0..11) |pg| {
+                const a = try p.acquire(pk(0, @intCast(l), 1, @intCast(pg)));
+                if (!a.hit) p.fillDone(a.slab);
+                p.unpinSlab(a.slab);
+                if (r == 1 and a.hit) r1_hits += 1;
+                if (r >= 1) {
+                    steady_total += 1;
+                    if (a.hit) steady_hits += 1;
+                }
+            }
+        }
+        try p.verify();
+    }
+    try testing.expectEqual(@as(u32, 0), p.sealed_n);
+    try testing.expect(r1_hits * 100 / 110 >= 85);
+    try testing.expect(steady_hits * 100 / steady_total >= 85);
+}
+
+test "pool: acquireNoPromote and lookupPinNoPromote keep prefill pages in probation; demoteAllToProbation resets protected" {
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 64, .page_bytes = 4096 });
+    defer p.deinit();
+    // Multi-chunk prefill accesses pages 0..31 repeatedly without promoting into protected.
+    for (0..4) |_| {
+        for (0..32) |pg| {
+            const a = try p.acquireNoPromote(pk(0, 0, 1, @intCast(pg)));
+            if (!a.hit) p.fillDone(a.slab);
+            p.unpinSlab(a.slab);
+            if (p.lookupPinNoPromote(pk(0, 0, 1, @intCast(pg)))) |s| p.unpinSlab(s);
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), p.prot_n);
+    try testing.expectEqual(@as(u32, 32), p.sealed_n);
+    // Normal decode accesses promote into protected, and demoteAllToProbation clears protected cleanly.
+    for (0..16) |pg| {
+        const a = try p.acquire(pk(0, 0, 1, @intCast(pg)));
+        try testing.expect(a.hit);
+        p.unpinSlab(a.slab);
+    }
+    try testing.expectEqual(@as(u32, 16), p.prot_n);
+    p.demoteAllToProbation();
+    try testing.expectEqual(@as(u32, 0), p.prot_n);
+    try p.verify();
+}
+
+test "pool: 16K non-promoted prefill -> 7000-page decode on N=13107 achieves >= 98% hit rate from Round 2" {
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 13107, .page_bytes = 4096 });
+    defer p.deinit();
+    // Simulate a 16K-context multi-chunk prefill: 15,000 pages across 11 layers sealed + flushed,
+    // plus non-promoting prefill reads over earlier chunks (protected stays empty).
+    var dirty_buf: [64]SlabId = undefined;
+    const prefill_per_layer: u32 = 1364; // 11 * 1364 = 15,004 pages
+    for (0..prefill_per_layer) |pg| {
+        for (0..11) |l| {
+            const t = try p.allocTail(pk(0, @intCast(l), 1, @intCast(pg)));
+            p.sealTail(t);
+        }
+        while (true) {
+            const n = p.takeDirty(&dirty_buf);
+            if (n == 0) break;
+            for (dirty_buf[0..n]) |id| _ = p.finishFlush(id, true);
+        }
+    }
+    // Multi-chunk prefill reads over early evicted pages (~4,000 misses via acquireNoPromote, matching real
+    // 16K multi-chunk prefill) must neither promote into protected nor latch `scan_mode = true`.
+    for (0..364) |pg| {
+        for (0..11) |l| {
+            const a = try p.acquireNoPromote(pk(0, @intCast(l), 1, @intCast(pg)));
+            if (!a.hit) p.fillDone(a.slab);
+            p.unpinSlab(a.slab);
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), p.prot_n);
+    try testing.expect(!p.scan_mode);
+    // Decode accesses a 7,007-page working set (11 layers x 637 pages, including early evicted pages 0..300
+    // and tail pages 1027..1363) with 2-window concurrent pinning across 6 rounds.
+    const per_layer: u32 = 637; // 11 * 637 = 7,007 pages
+    var win_buf: [2][per_layer]SlabId = undefined;
+    var win_live = [2]bool{ false, false };
+    var win_idx: usize = 0;
+    var r2_plus_hits: u64 = 0;
+    var r2_plus_total: u64 = 0;
+    for (0..6) |r| {
+        for (0..11) |l| {
+            if (win_live[win_idx]) {
+                for (win_buf[win_idx]) |s| p.unpinSlab(s);
+                win_live[win_idx] = false;
+            }
+            for (0..per_layer) |i| {
+                const pg: u32 = if (i < 300) @intCast(i) else @intCast(1027 + (i - 300));
+                const a = try p.acquire(pk(0, @intCast(l), 1, pg));
+                if (!a.hit) p.fillDone(a.slab);
+                win_buf[win_idx][i] = a.slab;
+                if (r >= 1) {
+                    r2_plus_total += 1;
+                    if (a.hit) r2_plus_hits += 1;
+                }
+            }
+            win_live[win_idx] = true;
+            win_idx ^= 1;
+        }
+        if (r == 0) try testing.expect(!p.scan_mode);
+    }
+    for (0..2) |w| if (win_live[w]) for (win_buf[w]) |s| p.unpinSlab(s);
+    try p.verify();
+    try testing.expect(!p.scan_mode);
+    try testing.expect(r2_plus_hits * 100 / r2_plus_total >= 98);
+}
+
+test "pool: promoteResidentBatch promotes only resident pages up to prot_cap and census reports tier state" {
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 64, .page_bytes = 4096 });
+    defer p.deinit();
+    for (0..40) |pg| {
+        const a = try p.acquireNoPromote(pk(0, 0, 1, @intCast(pg)));
+        p.fillDone(a.slab);
+        p.unpinSlab(a.slab);
+    }
+    const before = p.census();
+    try testing.expectEqual(@as(u32, 0), before.prot_n);
+    try testing.expectEqual(@as(u32, 40), before.prob_n);
+    try testing.expectEqual(@as(u32, 32), before.prot_cap);
+    try testing.expect(!before.scan_mode);
+    // Ask to promote 10 resident pages + 2 absent pages (999, 1000).
+    const req = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 999, 1000 };
+    try testing.expectEqual(@as(u32, 10), p.promoteResidentBatch(0, 1, 0, &req));
+    const after = p.census();
+    try testing.expectEqual(@as(u32, 10), after.prot_n);
+    try testing.expectEqual(@as(u32, 30), after.prob_n);
+    try testing.expectEqual(@as(u32, 30), p.sealed_n);
+    try p.verify();
+}
+
+test "pool: true SLRU adapts to 16K prefill -> 7K working set A -> 7K new working set B on N=13107 in <= 3 rounds (>= 98%)" {
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 13107, .page_bytes = 4096 });
+    defer p.deinit();
+    // Phase 0: 16K non-promoted prefill (15,004 sealed pages across 11 layers).
+    var dirty_buf: [64]SlabId = undefined;
+    for (0..1364) |pg| {
+        for (0..11) |l| {
+            const t = try p.allocTail(pk(0, @intCast(l), 1, @intCast(pg)));
+            p.sealTail(t);
+        }
+        while (true) {
+            const n = p.takeDirty(&dirty_buf);
+            if (n == 0) break;
+            for (dirty_buf[0..n]) |id| _ = p.finishFlush(id, true);
+        }
+    }
+    // Phase 1: 7,000-page working set A heats up to hit_count = 4 in protected (plus 4,141 more earlier
+    // pages to saturate protected 100% full at 11,141 slabs, then shifts to 7,000-page working set B).
+    for (0..4) |_| {
+        for (0..7000) |i| {
+            const a = try p.acquire(pk(0, @intCast(i % 11), 1, @intCast(20000 + i)));
+            if (!a.hit) p.fillDone(a.slab);
+            p.unpinSlab(a.slab);
+        }
+    }
+    try testing.expectEqual(@as(u32, 7000), p.prot_n);
+    // Phase 2: shift completely to disjoint 7,000-page working set B on N=13,107 (requires demoting
+    // stale A pages out of protected since 7,000 + 7,000 = 14,000 > prot_cap = 11,141).
+    var r2_hits: u64 = 0;
+    const w_b: u32 = 7000;
+    for (0..3) |r| {
+        for (0..w_b) |i| {
+            const pg: u32 = 50000 + @as(u32, @intCast(i));
+            const a = try p.acquire(pk(0, @intCast(i % 11), 1, pg));
+            if (!a.hit) p.fillDone(a.slab);
+            p.unpinSlab(a.slab);
+            if (r == 2 and a.hit) r2_hits += 1;
+        }
+    }
+    try p.verify();
+    try testing.expect(r2_hits * 100 / w_b >= 98);
 }

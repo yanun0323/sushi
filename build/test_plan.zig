@@ -204,6 +204,7 @@ pub const test_domains = [_]TestDomain{
         .run_gib = 6,
         .steps = &.{
             .{ .name = "test-qwen-shared", .group = "test-qwen-core", .files = &.{ "qwen4/qwen4_shared", "qwen4/qwen4_hc", "qwen4/qwen4_hc_prefill_test", "qwen4/qwen4_trunk_stq_test" }, .holds_cut = false, .run_gib = 4, .weight = 34 },
+            .{ .name = "test-qwen4-kv-offload", .files = &.{"qwen4/qwen4_offload_test"}, .holds_cut = false, .run_gib = 2, .lane = .gpu, .weight = 10 },
             .{ .name = "test-qwen-core", .group = "test-qwen-core", .rest = true, .weight = 38 },
             .{
                 .name = "test-qwen-qsa",
