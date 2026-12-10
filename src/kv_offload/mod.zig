@@ -716,6 +716,61 @@ pub const Manager = struct {
         return dropped;
     }
 
+    /// Bulk-writes pages `[0, total_pages)` of `(req_slot, layer)` straight into the slot's delta file, cycling
+    /// `template_pages` (each exactly `page_bytes`), and indexes every one. Used by benchmarks to build a frozen
+    /// multi-hundred-thousand-token KV on SSD without prefilling it. Returns the bytes written.
+    pub fn hydrateFrozenLayer(self: *Manager, req_slot: u8, layer: u8, total_pages: u32, template_pages: []const []const u8) Error!u64 {
+        return self.hydrateFrozenLayerFrom(req_slot, layer, 0, total_pages, template_pages);
+    }
+
+    /// Like `hydrateFrozenLayer` but writes only `[first_page, total_pages)`: the pages below `first_page` (e.g. a real
+    /// seed prompt's sealed pages) stay untouched. `first_page` is clamped up to the delta's base boundary. Writes
+    /// bypass the governor (a benchmark setup step) and never touch the pool except to drop stale pool pages `>= first_page`.
+    pub fn hydrateFrozenLayerFrom(self: *Manager, req_slot: u8, layer: u8, first_page: u32, total_pages: u32, template_pages: []const []const u8) Error!u64 {
+        if (template_pages.len == 0 or layer >= self.layers or total_pages > self.st.max_pages) return error.InvalidArgument;
+        for (template_pages) |t| if (t.len != self.pool.page_bytes) return error.InvalidArgument;
+        const gen = try self.beginRead(req_slot);
+        defer self.endRead();
+        const io_ = io();
+        // One writer to the append-only delta file at a time (the flush path holds this too).
+        self.flush_mu.lockUncancelable(io_);
+        defer self.flush_mu.unlock(io_);
+        var d: *store.Delta = undefined;
+        {
+            self.mu.lockUncancelable(io_);
+            defer self.mu.unlock(io_);
+            const s = &self.slots[req_slot];
+            if (!s.active or s.closing or s.gen != gen or s.delta == null) return error.SlotInactive;
+            d = s.delta.?;
+            self.flush_inflight += 1;
+        }
+        defer {
+            self.mu.lockUncancelable(io_);
+            self.flush_inflight -= 1;
+            self.flush_cv.broadcast(io_);
+            self.mu.unlock(io_);
+        }
+        var p: u32 = @max(first_page, d.base_limit);
+        _ = self.pool.invalidateFromPageLayer(req_slot, gen, layer, p);
+        var written_bytes: u64 = 0;
+        var pages: [64][]const u8 = undefined;
+        var crcs: [64]u32 = undefined;
+        while (p < total_pages) {
+            const n: usize = @min(pages.len, total_pages - p);
+            // `commit` stores `file_idx + 1` as a u32: the file must stay below that many pages.
+            if (@as(u64, d.file_pages) + n >= std.math.maxInt(u32)) return error.InvalidArgument;
+            for (0..n) |i| pages[i] = template_pages[(p + i) % template_pages.len];
+            const res = d.appendPages(pages[0..n], &crcs, true) catch return error.IoFailed;
+            if (res.written == 0) return error.IoFailed;
+            self.mu.lockUncancelable(io_);
+            for (0..res.written) |i| d.commit(layer, p + @as(u32, @intCast(i)), res.first_file_idx + @as(u32, @intCast(i)), crcs[i]);
+            self.mu.unlock(io_);
+            p += @intCast(res.written);
+            written_bytes += @as(u64, res.written) * self.pool.page_bytes;
+        }
+        return written_bytes;
+    }
+
     /// Copies the content of page `page_id` of `(req_slot, layer)` into `dst` (`page_bytes`; the partial boundary
     /// page a restore or rollback re-seeds its tail frame with), from the pool if resident, else from disk
     /// (the delta, or the restored base even above its boundary).
@@ -1612,6 +1667,48 @@ test "manager: P1 prefetch never blocks concurrent P0 fetch on fetch_mu or io_en
     t.join();
     try testing.expect(bg.err == null);
     try testing.expect(bg.res != null);
+    try testing.expectEqual(@as(u32, 0), m.stats().pinned_pages);
+    try m.pool.verify();
+}
+
+test "manager: hydrateFrozenLayerFrom bulk-writes template pages after a real seed and fetch reads them back bit-exact" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    var gov: governor_mod.Governor = .{};
+    const m = try Manager.create(testing.allocator, testOptions(try tmpRoot(&tmp, &rb), &gov, 48));
+    defer m.destroy();
+    try m.beginRequest(0, 1, null);
+    // A real 10-page seed, then 120 frozen pages cycling 3 template pages: 130 pages total (> pool of 48 slabs).
+    try writeTailPages(m, 0, 0, 0, 10, 1);
+    try testing.expect(m.flushAll(5000));
+    var tmpl_bufs: [3][page_bytes]u8 = undefined;
+    var tmpl: [3][]const u8 = undefined;
+    for (&tmpl_bufs, 0..) |*b, i| {
+        pattern(b, 9, 0, @intCast(i));
+        tmpl[i] = b;
+    }
+    const bytes = try m.hydrateFrozenLayerFrom(0, 0, 10, 130, &tmpl);
+    try testing.expectEqual(@as(u64, 120) * page_bytes, bytes);
+    try testing.expectError(error.InvalidArgument, m.hydrateFrozenLayer(0, 0, 130, &.{}));
+    try testing.expectError(error.InvalidArgument, m.hydrateFrozenLayer(0, 0, 100_000, &tmpl)); // > max_pages
+    var phys: [4]SlabId = undefined;
+    var p: u32 = 0;
+    while (p < 130) : (p += 4) {
+        const n: usize = @min(4, 130 - p);
+        var ids: [4]u32 = undefined;
+        for (0..n) |i| ids[i] = p + @as(u32, @intCast(i));
+        _ = try m.fetch(0, 0, ids[0..n], phys[0..n], null);
+        for (0..n) |i| {
+            const pg = ids[i];
+            if (pg < 10) {
+                try expectSlab(m, phys[i], 1, 0, pg);
+            } else {
+                try testing.expectEqualSlices(u8, tmpl[pg % 3], m.pool.slabBytes(phys[i]));
+            }
+        }
+        m.unpin(phys[0..n]);
+    }
     try testing.expectEqual(@as(u32, 0), m.stats().pinned_pages);
     try m.pool.verify();
 }

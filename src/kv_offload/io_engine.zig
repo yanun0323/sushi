@@ -51,9 +51,22 @@ pub const TestHook = struct {
 
 extern "c" fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) c_int;
 const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+
+/// Pins the calling thread to `QOS_CLASS_USER_INTERACTIVE` on Darwin (P-core scheduling, no E-core wake jitter).
+/// Every P0 read worker calls it at entry; callers that block on P0 reads (the GPU-encode worker) may too.
+/// No-op on other platforms.
+pub fn setThreadUserInteractiveQos() void {
+    if (comptime builtin.os.tag == .macos) _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+
+/// Background (P1 prefetch) workers run one class lower so P0 always wins P-core scheduling.
+fn setBackgroundWorkerQos() void {
+    if (comptime builtin.os.tag == .macos) _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+}
 
 fn setInteractiveQos() void {
-    if (comptime builtin.os.tag == .macos) _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    setThreadUserInteractiveQos();
 }
 
 fn ioNow() std.Io {
@@ -290,6 +303,7 @@ pub const IoEngine = struct {
     }
 
     fn bgWorkerMain(self: *IoEngine) void {
+        setBackgroundWorkerQos();
         const io = ioNow();
         var seen_seq: u64 = 0;
         while (true) {

@@ -14,8 +14,10 @@ const arch_state_mod = @import("../arch/handle.zig");
 const mtp_mod = @import("../mtp.zig");
 const verify_moe = @import("../verify_moe.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
+const api = @import("../tensor/api.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_attn = @import("qwen4_attn.zig");
+const qwen4_offload = @import("qwen4_offload.zig");
 const qwen4_moe = @import("qwen4_moe.zig");
 const qwen4_config = @import("qwen4_config.zig");
 const qwen4_gdn = @import("qwen4_gdn.zig");
@@ -1756,7 +1758,140 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     };
     errdefer _ = mlx.mlx_array_free(out);
     try qwen4_plan.endExec(&ex);
+    if (!api.core_mod.dryOn() and ctx.batch_slots == null and tok_seq > 1 and !ctx.skip_lm_head and !ctx.arch_ctx.qwen4.verify_rows) {
+        if (self.arch_state.qwen4.kv_offload) |rt| {
+            try maybeBenchHydrateFrozenContext(self, ctx, rt);
+        }
+    }
     return out;
+}
+
+var bench_hydrate_tokens_cache: ?usize = null;
+
+fn benchHydrateTargetTokens() usize {
+    if (bench_hydrate_tokens_cache) |v| return v;
+    const raw = std.c.getenv("SUSHI_KV_OFFLOAD_BENCH_HYDRATE_TOKENS") orelse {
+        bench_hydrate_tokens_cache = 0;
+        return 0;
+    };
+    const parsed = std.fmt.parseInt(usize, std.mem.sliceTo(raw, 0), 10) catch 0;
+    bench_hydrate_tokens_cache = parsed;
+    return parsed;
+}
+
+fn benchSplitMix64(x0: u64) u64 {
+    var x = x0 +% 0x9E37_79B9_7F4A_7C15;
+    x = (x ^ (x >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+    x = (x ^ (x >> 27)) *% 0x94D0_49BB_1331_11EB;
+    return x ^ (x >> 31);
+}
+
+/// Benchmark-only frozen-context bulk hydrator gated strictly by `SUSHI_KV_OFFLOAD_BENCH_HYDRATE_TOKENS`.
+/// Runs right after a real seed prefill (`cur_pos >= 256`, outside plan execution) to expand all trunk
+/// QSA layers' `.kvp` SSD files and `qsa_pooled` banks to `target_tokens` (e.g. `800,000`) in seconds.
+fn maybeBenchHydrateFrozenContext(self: *Trunk, ctx: *ForwardCtx, rt: *qwen4_offload.Runtime) !void {
+    const raw_target = benchHydrateTargetTokens();
+    if (raw_target == 0) return;
+    const entries = ctx.ssm_entries orelse return;
+    const cfg = &self.config;
+    const ratio: usize = @max(@as(usize, cfg.indexer_compress_ratio), 1);
+    const target: usize = (raw_target / ratio) * ratio;
+    if (target == 0) return;
+
+    // Locate the first offload-bound trunk QSA layer and verify this is a real seed prompt (not `warmServed`).
+    const n_layers: usize = @min(@as(usize, cfg.num_hidden_layers), entries.len);
+    var req_slot: ?u8 = null;
+    var seed_pos: usize = 0;
+    for (0..n_layers) |l| {
+        if (cfg.isLinearLayer(@intCast(l))) continue;
+        const acc = qwen4_qsa_state.qsaAccel(&entries[l]);
+        if (acc.offload_bound and acc.offload_ctx == @as(?*anyopaque, @ptrCast(rt))) {
+            req_slot = acc.offload_slot;
+            seed_pos = rt.layerState(acc.offload_slot, acc.offload_ord).pos;
+            break;
+        }
+    }
+    const slot = req_slot orelse return;
+    if (seed_pos < 256 or target <= seed_pos) return;
+
+    const io_ = std.Io.Threaded.global_single_threaded.io();
+    const t0 = std.Io.Clock.awake.now(io_).nanoseconds;
+    try api.synchronize(self.s);
+
+    const target_blocks: usize = target / ratio;
+    var total_bytes: u64 = 0;
+
+    {
+        const owned = mlx.engine.widePhase();
+        defer owned.end();
+
+        for (0..n_layers) |l| {
+            if (cfg.isLinearLayer(@intCast(l))) continue;
+            const ord = qwen4_offload.Runtime.trunkOrdinal(cfg, @intCast(l)) orelse continue;
+            const entry = &entries[l];
+            const acc = qwen4_qsa_state.qsaAccel(entry);
+            if (!acc.offload_bound or acc.offload_ctx != @as(?*anyopaque, @ptrCast(rt))) continue;
+
+            total_bytes += try rt.hydrateBenchLayer(slot, ord, target, self.s);
+            if (l < ctx.cache.entries.len) {
+                ctx.cache.entries[l].offset = target;
+            }
+
+            if (entry.qsa_pooled.ctx != null) {
+                const psh = mlx.getShape(entry.qsa_pooled);
+                if (psh.len == 3 and psh[0] == 1 and psh[1] > 0 and psh[2] > 0) {
+                    const seed_blocks: usize = @intCast(psh[1]);
+                    const idx_hd: usize = @intCast(psh[2]);
+                    const src_contig = try api.contiguous(entry.qsa_pooled);
+                    defer api.free(src_contig);
+                    try mlx.check(mlx.mlx_array_eval(src_contig));
+                    const src_ptr = mlx.mlx_array_data_bfloat16(src_contig) orelse return error.MlxError;
+
+                    const dst = try self.allocator.alloc(u16, target_blocks * idx_hd);
+                    defer self.allocator.free(dst);
+                    const copy_blocks = @min(seed_blocks, target_blocks);
+                    @memcpy(dst[0 .. copy_blocks * idx_hd], src_ptr[0 .. copy_blocks * idx_hd]);
+                    for (copy_blocks..target_blocks) |blk| {
+                        const h = benchSplitMix64((@as(u64, ord) << 32) ^ @as(u64, blk));
+                        const gain: f32 = 0.80 + 0.40 * (@as(f32, @floatFromInt(h & 0xFFFF)) / 65535.0);
+                        const rot: usize = @intCast((h >> 16) % idx_hd);
+                        const src_row = src_ptr[(blk % seed_blocks) * idx_hd ..][0..idx_hd];
+                        const dst_row = dst[blk * idx_hd ..][0..idx_hd];
+                        for (0..idx_hd) |d| {
+                            const v_f32: f32 = @bitCast(@as(u32, src_row[(d + rot) % idx_hd]) << 16);
+                            const scaled: u32 = @bitCast(v_f32 * gain);
+                            dst_row[d] = @intCast((scaled + 0x7FFF + ((scaled >> 16) & 1)) >> 16);
+                        }
+                    }
+
+                    const new_pooled = try mlx.newData(dst.ptr, &.{ 1, @intCast(target_blocks), @intCast(idx_hd) }, .bfloat16);
+                    errdefer _ = mlx.mlx_array_free(new_pooled);
+                    try mlx.check(mlx.mlx_array_eval(new_pooled));
+                    _ = mlx.mlx_array_free(entry.qsa_pooled);
+                    entry.qsa_pooled = new_pooled;
+                }
+            }
+            entry.qsa_hist_rows = @intCast(target);
+            acc.pooled_buf.deinit();
+            acc.pooled_buf = .none;
+            acc.pooled_blocks = 0;
+            acc.clearScoreBank();
+            acc.reserve_rows = @max(acc.reserve_rows, target + 4096);
+            acc.end_rows = @max(acc.end_rows, target + 4096);
+        }
+    }
+
+    ctx.cache.step = target;
+    ctx.cache.end_tokens = @max(ctx.cache.end_tokens, target + 4096);
+    ctx.moe_seq_offset.* = target;
+    try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, target + 4096, null);
+
+    const t1 = std.Io.Clock.awake.now(io_).nanoseconds;
+    const elapsed_ms: u64 = @intCast(@max(t1 - t0, 0) / std.time.ns_per_ms);
+    log.info(
+        "[qwen4-offload-bench] hydrated pos={d} kvp_mb={d} in {d} ms\n",
+        .{ target, total_bytes / (1024 * 1024), elapsed_ms },
+    );
 }
 
 // ── Batched-decode forward pass ──

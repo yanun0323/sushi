@@ -203,12 +203,13 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
             // `conc` (maximizing per-window pin headroom on tight pools like `--kv-offload-ram-gb 0.1`).
             const max_slots: u8 = @intCast(@min(@max(conc, 1), offload.max_slots_cap));
             // When `n_slabs` has headroom above `requiredSlabs(max_slots, 4)`, raise per-window pin budget
-            // up to 4096 so wide prefill sub-chunks and depth-6 MTP verify never hit `TooManyMisses`/`TooManyPins`.
+            // up to 8192 so 4096-row wide prefill chunks (up to 64K+ context) run in 1 tiled pass and
+            // depth-6 MTP verify never hits `TooManyMisses`/`TooManyPins`.
             const tail_slabs: u64 = geom.activeTailSlabs(max_slots);
             const win_denom: u64 = @as(u64, max_slots) * @max(@as(u64, geom.max_pinned_windows), 1);
             if (n_slabs > tail_slabs + 64 and win_denom > 0) {
                 const avail_per_win: u64 = (@as(u64, n_slabs) - tail_slabs - 64) / win_denom;
-                const boosted: u32 = @intCast(@min(@as(u64, 4096), avail_per_win));
+                const boosted: u32 = @intCast(@min(@as(u64, 8192), avail_per_win));
                 if (boosted > geom.max_unique_pages_per_window) {
                     geom.max_unique_pages_per_window = boosted;
                 }
@@ -232,11 +233,12 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
                 .geometry = geom,
                 .n_slabs = n_slabs,
                 .max_slots = max_slots,
+                .max_pages = 262_144,
                 .dir = dir,
                 .entries_per_window = @max(topk_blocks * 16, 8192),
                 .max_tail_rows_per_window = 128,
-                .prefill_entries = 1_056_768, // 512 tiles * 2064 = 2048-row tiled prefill chunks (4 MiB x 2)!
-                .prefill_max_tiles = 512,
+                .prefill_entries = 2_113_536, // 1024 tiles * 2064 = full 4096-row tiled prefill chunks in 1 pass (8 MiB x 2)!
+                .prefill_max_tiles = 1024,
             });
             xfm.arch_state.qwen4.kv_offload = rt;
             xfm.config.kv_offload_active = true;

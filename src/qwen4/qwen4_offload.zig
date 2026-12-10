@@ -29,9 +29,9 @@ const W_INFLIGHT = kv_offload.window.W_INFLIGHT;
 pub const max_joined_reqs: usize = 16;
 pub const max_offload_layers: usize = 64;
 pub const max_slots_cap: usize = 32;
-pub const max_tail_frames: usize = 64;
+pub const max_tail_frames: usize = 128;
 /// Maximum consecutive QSA blocks prepared in one `appendKvSlab` launch.
-pub const max_tail_blocks: usize = 192;
+pub const max_tail_blocks: usize = 384;
 /// Keep 2 unsealed tail pages pinned per `(req_slot, layer_ord)` so unaccepted MTP / DFlash drafts write 0 SSD bytes.
 pub const default_keep_unsealed_tails: u8 = 2;
 
@@ -66,7 +66,7 @@ pub const TailFrame = struct {
 
 pub const TailTracker = struct {
     frames: [max_tail_frames]TailFrame = @splat(.{}),
-    len: u8 = 0,
+    len: u16 = 0,
 
     pub fn find(self: *const TailTracker, page_id: u32) ?usize {
         for (0..self.len) |i| {
@@ -95,7 +95,7 @@ pub const TailTracker = struct {
 
 pub const PreparedBlocks = struct {
     first_blk: u32 = 0,
-    n_blks: u8 = 0,
+    n_blks: u16 = 0,
     /// Bit-packed `(slab_id << 4) | sub_blk` for blocks `[first_blk .. first_blk + n_blks)`.
     phys: [max_tail_blocks]i32 = @splat(-1),
 };
@@ -125,7 +125,7 @@ pub const RuntimeOptions = struct {
     geometry: kv_offload.PageGeometry,
     n_slabs: u32,
     max_slots: u8 = 4,
-    max_pages: u32 = 131072,
+    max_pages: u32 = 262_144,
     dir: []const u8,
     lru_headroom_slabs: u32 = 4,
     flush_watermark_percent: u8 = 75,
@@ -209,6 +209,7 @@ const ResolveJob = struct {
 const p1_max_hint_pages: usize = 1024;
 const p1_max_misses_per_layer: usize = 96;
 const p1_micro_batch: usize = 16;
+const p1_max_fresh_neighbors: usize = 32;
 
 const P1Hint = struct {
     valid: bool = false,
@@ -218,6 +219,10 @@ const P1Hint = struct {
     req_gen: u32 = 0,
     n_pages: u16 = 0,
     pages: [p1_max_hint_pages]u32 = @splat(0),
+    /// Secondary cascade target (`L+2`) scanned when `next_layer` (`L+1`) already has 0 misses.
+    alt_layer: u8 = 0,
+    alt_n_pages: u16 = 0,
+    alt_pages: [p1_max_hint_pages]u32 = @splat(0),
 };
 
 const P1Yield = enum { none, superseded, busy };
@@ -329,6 +334,9 @@ pub const Runtime = struct {
     prev_pages_len: []u32,
     prev_cap: u32,
     predict_scratch: []u32,
+    /// Spatial `+/-1` neighbors of freshly missed pages on the current step (owned by `workerMain`).
+    fresh_miss_neighbors: [p1_max_fresh_neighbors]u32 = @splat(0),
+    fresh_miss_neighbors_n: usize = 0,
 
     /// Scratch buffers owned exclusively by the CPU listener thread (zero per-step heap allocs).
     dedup_pages: []u32,
@@ -1257,6 +1265,57 @@ pub const Runtime = struct {
         }
     }
 
+    /// Bulk-hydrates `(req_slot, layer_ord)` from its already-prefilled seed pages up to `target_tokens`
+    /// directly onto SSD via `Manager.hydrateFrozenLayerFrom` (cycling up to 32 real seed KV pages in
+    /// coalesced 256 KiB `pwritev`s), allocating a pinned partial tail slab when `target_tokens % page_tokens != 0`.
+    /// Benchmark-only path gated by `SUSHI_KV_OFFLOAD_BENCH_HYDRATE_TOKENS`. Returns bytes written to `.kvp`.
+    pub fn hydrateBenchLayer(self: *Runtime, req_slot: u8, layer_ord: u8, target_tokens: usize, s: api.Stream) !u64 {
+        if (api.core_mod.dryOn()) return 0;
+        if (req_slot >= self.max_slots or layer_ord >= self.offloaded_layers) return error.InvalidSlot;
+        const st = &self.layers[req_slot][layer_ord];
+        if (target_tokens <= st.pos) return 0;
+        const layout = self.layer_layouts[layer_ord];
+        const seed_full_pages: u32 = @intCast(st.pos / layout.page_tokens);
+        const target_full_pages: u32 = @intCast(target_tokens / layout.page_tokens);
+        const rem_tok: usize = target_tokens % layout.page_tokens;
+        if (seed_full_pages == 0 or target_full_pages <= seed_full_pages) return 0;
+
+        try self.sealAllLayerTails(req_slot, layer_ord, s);
+        while (self.manager.flushStep(true) != .idle) {}
+
+        const n_tpl: usize = @min(@as(usize, seed_full_pages), 32);
+        const page_bytes: usize = self.geometry.page_bytes;
+        const tpl_backing = try self.gpa.alloc(u8, n_tpl * page_bytes);
+        defer self.gpa.free(tpl_backing);
+        var tpl_slices: [32][]const u8 = undefined;
+        var valid_tpl: usize = 0;
+        for (0..n_tpl) |pi| {
+            const dst = tpl_backing[valid_tpl * page_bytes ..][0..page_bytes];
+            const h = try self.manager.hydrateBoundary(req_slot, layer_ord, @intCast(pi), dst);
+            if (h != .absent) {
+                tpl_slices[valid_tpl] = dst;
+                valid_tpl += 1;
+            }
+        }
+        if (valid_tpl == 0) return error.PageNotOnDisk;
+
+        const written = try self.manager.hydrateFrozenLayerFrom(
+            req_slot,
+            layer_ord,
+            seed_full_pages,
+            target_full_pages,
+            tpl_slices[0..valid_tpl],
+        );
+        if (rem_tok > 0) {
+            const slab = try self.manager.allocTail(req_slot, layer_ord, target_full_pages);
+            errdefer self.manager.releaseTail(slab);
+            @memcpy(self.manager.pool.slabBytes(slab), tpl_slices[0]);
+            try st.tails.append(.{ .page_id = target_full_pages, .slab = slab, .write_seq = 0 });
+        }
+        st.pos = target_tokens;
+        return written;
+    }
+
     /// Atomic per-layer rollback/truncation (hooked alongside `rollbackQsaAux` and `qwen4MtpTruncate`):
     /// - Fast path (normal MTP partial-accept rollback inside pinned unsealed tail slabs): ZERO `flushEpoch`
     ///   syncs, ZERO SSD writes, and ZERO `manager.truncateLayer` calls!
@@ -1665,8 +1724,17 @@ pub const Runtime = struct {
         return .none;
     }
 
-    fn postP1Hint(self: *Runtime, req_slot: u8, next_layer: u8, req_gen: u32, pages: []const u32) void {
-        if (pages.len == 0) return;
+    fn postP1Hint(
+        self: *Runtime,
+        req_slot: u8,
+        next_layer: u8,
+        req_gen: u32,
+        pages: []const u32,
+        extra_neighbors: []const u32,
+        alt_layer: u8,
+        alt_pages: []const u32,
+    ) void {
+        if (pages.len == 0 and alt_pages.len == 0) return;
         // Never drop on `worker_busy`, `p1_busy`, or `q_len_atomic > 0` (encode-ahead keeps `q_len > 0`
         // across all trunk layers while `workerMain` sleeps on `ev_gpu_step` for ~2–3 ms!).
         if (self.p1_stop.load(.acquire) or self.poisoned.load(.acquire) or
@@ -1676,17 +1744,23 @@ pub const Runtime = struct {
             return;
         }
         const io_ = io();
-        // `p1_mu` is NEVER held across I/O or pool lookups — only guards this <=4 KiB overwrite mailbox.
+        // `p1_mu` is NEVER held across I/O or pool lookups — only guards this <=8 KiB overwrite mailbox.
         self.p1_mu.lockUncancelable(io_);
         defer self.p1_mu.unlock(io_);
-        const n: usize = @min(pages.len, p1_max_hint_pages);
+        const n_base: usize = @min(pages.len, p1_max_hint_pages);
+        const n_extra: usize = @min(extra_neighbors.len, p1_max_hint_pages - n_base);
+        const n_alt: usize = @min(alt_pages.len, p1_max_hint_pages);
         const new_gen = self.p1_hint_gen.fetchAdd(1, .acq_rel) + 1;
         self.p1_hint.gen = new_gen;
         self.p1_hint.req_slot = req_slot;
         self.p1_hint.next_layer = next_layer;
         self.p1_hint.req_gen = req_gen;
-        self.p1_hint.n_pages = @intCast(n);
-        @memcpy(self.p1_hint.pages[0..n], pages[0..n]);
+        self.p1_hint.n_pages = @intCast(n_base + n_extra);
+        if (n_base > 0) @memcpy(self.p1_hint.pages[0..n_base], pages[0..n_base]);
+        if (n_extra > 0) @memcpy(self.p1_hint.pages[n_base..][0..n_extra], extra_neighbors[0..n_extra]);
+        self.p1_hint.alt_layer = alt_layer;
+        self.p1_hint.alt_n_pages = @intCast(n_alt);
+        if (n_alt > 0) @memcpy(self.p1_hint.alt_pages[0..n_alt], alt_pages[0..n_alt]);
         self.p1_hint.valid = true;
         self.p1_cv.signal(io_);
     }
@@ -1719,11 +1793,12 @@ pub const Runtime = struct {
                 },
             }
 
-            // Pre-filter candidate pages in pure RAM (never holding `fetch_mu` or `p1_mu`) and cap misses
-            // per layer to `p1_max_misses_per_layer` so P1 never thrashes a tight SLRU pool.
+            // Pre-filter candidate pages in pure RAM (`pool.isResident`, never holding `fetch_mu` or `p1_mu`).
+            // If primary `next_layer` (`L+1`) has 0 misses, cascade immediately to `alt_layer` (`L+2`).
+            var fetch_layer = hint.next_layer;
             var n_miss: usize = 0;
             var n_hits: u64 = 0;
-            const n_cand: usize = hint.n_pages;
+            var n_cand: usize = hint.n_pages;
             var yielded_early = false;
             for (hint.pages[0..n_cand], 0..) |pg, pi| {
                 if ((pi & 31) == 0 and pi > 0) {
@@ -1748,6 +1823,34 @@ pub const Runtime = struct {
                     if (n_miss >= p1_max_misses_per_layer) break;
                 }
             }
+            if (!yielded_early and n_miss == 0 and hint.alt_n_pages > 0) {
+                fetch_layer = hint.alt_layer;
+                const alt_cand: usize = hint.alt_n_pages;
+                n_cand += alt_cand;
+                for (hint.alt_pages[0..alt_cand], 0..) |pg, pi| {
+                    if ((pi & 31) == 0 and pi > 0) {
+                        const yr = self.p1YieldReason(my_gen);
+                        if (yr != .none) {
+                            if (yr == .busy) _ = self.p1_dropped_busy.fetchAdd(1, .monotonic);
+                            yielded_early = true;
+                            break;
+                        }
+                    }
+                    const key: kv_offload.PageKey = .{
+                        .req_slot = hint.req_slot,
+                        .layer = hint.alt_layer,
+                        .req_gen = hint.req_gen,
+                        .page_id = pg,
+                    };
+                    if (self.manager.pool.isResident(key)) {
+                        n_hits += 1;
+                    } else {
+                        miss_buf[n_miss] = pg;
+                        n_miss += 1;
+                        if (n_miss >= p1_max_misses_per_layer) break;
+                    }
+                }
+            }
             _ = self.p1_prefetches.fetchAdd(n_cand, .monotonic);
             if (n_hits > 0) _ = self.p1_hits.fetchAdd(n_hits, .monotonic);
             if (yielded_early or n_miss == 0) continue;
@@ -1765,7 +1868,7 @@ pub const Runtime = struct {
                     break;
                 }
                 const step = @min(p1_micro_batch, n_miss - off);
-                const p1_res = self.manager.prefetch(hint.req_slot, hint.next_layer, miss_buf[off..][0..step]) catch break;
+                const p1_res = self.manager.prefetch(hint.req_slot, fetch_layer, miss_buf[off..][0..step]) catch break;
                 fetched += p1_res.misses;
                 if (p1_res.hits > 0) _ = self.p1_hits.fetchAdd(p1_res.hits, .monotonic);
                 if (p1_res.busy) {
@@ -1784,6 +1887,9 @@ pub const Runtime = struct {
     }
 
     fn workerMain(self: *Runtime) void {
+        // Pin P0 resolver thread to Darwin P-cores (`QOS_CLASS_USER_INTERACTIVE`) to eliminate E-core
+        // wakeup jitter on `ev_gpu_step`.
+        kv_offload.io_engine.setThreadUserInteractiveQos();
         const io_ = io();
         while (true) {
             self.q_mu.lockUncancelable(io_);
@@ -1905,6 +2011,7 @@ pub const Runtime = struct {
         }
         const off_l: usize = self.offloaded_layers;
         if (off_l <= 1) return;
+        const trunk_count: usize = if (self.mtp_layer_ord) |mo| @min(@as(usize, mo), off_l) else off_l;
         for (job.reqs[0..job.n_reqs], 0..) |r, ri| {
             if (r.is_prefill) continue;
             const prev_layer = self.last_decode_layer[r.req_slot];
@@ -1916,6 +2023,7 @@ pub const Runtime = struct {
             // of redundantly re-scanning Layer 0 six times.
             var target_layer: u8 = @intCast((@as(usize, r.layer_ord) + 1) % off_l);
             var use_stride = false;
+            var is_mtp_repeat = false;
             if (self.mtp_layer_ord) |mtp_ord| {
                 if (r.layer_ord == mtp_ord) {
                     if (prev_layer != mtp_ord) {
@@ -1924,29 +2032,52 @@ pub const Runtime = struct {
                     } else {
                         target_layer = mtp_ord;
                         use_stride = true;
+                        is_mtp_repeat = true;
                     }
                 }
             }
             const cur_m = req_misses[ri];
             const prev_target_m = self.last_layer_misses[r.req_slot][target_layer];
             self.last_layer_misses[r.req_slot][r.layer_ord] = cur_m;
-            // Zero P1 thread wakeups / `pool.mu` contention during warm steady-state decode!
-            if (cur_m == 0 and prev_target_m == 0) continue;
+            // On trunk layers, always scan `L+1` (and cascade to `L+2` when `L+1` has 0 misses) via
+            // cheap `pool.isResident` on the P1 thread; only skip repeated MTP steps when both had 0 misses.
+            if (is_mtp_repeat and cur_m == 0 and prev_target_m == 0) continue;
 
             const idx = @as(usize, r.req_slot) * off_l + target_layer;
             const prev_n = self.prev_pages_len[idx];
-            if (prev_n == 0) continue;
-            const prev_slice = self.prev_pages_buf[idx * self.prev_cap ..][0..prev_n];
+            const prev_slice: []const u32 = if (prev_n > 0)
+                self.prev_pages_buf[idx * self.prev_cap ..][0..prev_n]
+            else
+                &.{};
+
+            // Cascade target `L+2` on trunk layers so P1 keeps prefetching ahead when `L+1` is already warm.
+            var alt_layer: u8 = 0;
+            var alt_slice: []const u32 = &.{};
+            if (!use_stride and trunk_count >= 3 and r.layer_ord < trunk_count) {
+                alt_layer = @intCast((@as(usize, r.layer_ord) + 2) % trunk_count);
+                if (alt_layer != target_layer) {
+                    const alt_idx = @as(usize, r.req_slot) * off_l + alt_layer;
+                    const alt_n = self.prev_pages_len[alt_idx];
+                    if (alt_n > 0) alt_slice = self.prev_pages_buf[alt_idx * self.prev_cap ..][0..alt_n];
+                }
+            }
+
             if (use_stride) {
+                if (prev_slice.len == 0) continue;
                 const next_layout = self.layer_layouts[target_layer];
                 const page_count: u32 = @intCast((@as(usize, r.logical_kL) + next_layout.page_tokens - 1) / next_layout.page_tokens);
                 const n_pred = kv_offload.hostPredict(prev_slice, page_count, self.predict_scratch);
                 if (n_pred == 0) continue;
-                self.postP1Hint(r.req_slot, target_layer, self.slot_gen[r.req_slot], self.predict_scratch[0..n_pred]);
+                self.postP1Hint(r.req_slot, target_layer, self.slot_gen[r.req_slot], self.predict_scratch[0..n_pred], &.{}, 0, &.{});
             } else {
-                // Prioritize exact previous working-set pages for trunk/L0 so P1 never dilutes its
-                // tight per-layer miss budget with speculative `+1` neighbors before fetching real misses.
-                self.postP1Hint(r.req_slot, target_layer, self.slot_gen[r.req_slot], prev_slice);
+                const extra_nb: []const u32 = if (self.fresh_miss_neighbors_n > 0)
+                    self.fresh_miss_neighbors[0..self.fresh_miss_neighbors_n]
+                else
+                    &.{};
+                if (prev_slice.len == 0 and alt_slice.len == 0) continue;
+                // Prioritize exact previous working-set pages for `L+1`, followed by `+/-1` spatial
+                // neighbors of fresh P0 misses, cascading to `L+2` if `L+1` is already 100% resident.
+                self.postP1Hint(r.req_slot, target_layer, self.slot_gen[r.req_slot], prev_slice, extra_nb, alt_layer, alt_slice);
             }
         }
     }
@@ -2149,9 +2280,52 @@ pub const Runtime = struct {
             }
         }
 
-        // Record unique pages for next step's Phase-1 host-predictive prefetch.
+        // Record unique pages for next step's Phase-1 host-predictive prefetch, and capture `+/-1`
+        // spatial neighbors of newly-attended pages whenever this decode step incurred P0 misses.
         const off_l: usize = self.offloaded_layers;
         const hist_idx = @as(usize, r.req_slot) * off_l + r.layer_ord;
+        self.fresh_miss_neighbors_n = 0;
+        if (!r.is_prefill and out_misses > 0 and n_unique > 0) {
+            const old_n = @min(self.prev_pages_len[hist_idx], 1024);
+            const old_slice = self.prev_pages_buf[hist_idx * self.prev_cap ..][0..old_n];
+            var prev_ht: [2048]u32 = @splat(sentinel);
+            for (old_slice) |op| {
+                var slot = (op *% 0x9E37_79B1) & 2047;
+                while (prev_ht[slot] != sentinel and prev_ht[slot] != op) slot = (slot + 1) & 2047;
+                prev_ht[slot] = op;
+            }
+            const page_count: u32 = @intCast((@as(usize, r.logical_kL) + layout.page_tokens - 1) / layout.page_tokens);
+            for (self.dedup_pages[0..n_unique]) |pg| {
+                var slot = (pg *% 0x9E37_79B1) & 2047;
+                var was_prev = false;
+                while (prev_ht[slot] != sentinel) : (slot = (slot + 1) & 2047) {
+                    if (prev_ht[slot] == pg) {
+                        was_prev = true;
+                        break;
+                    }
+                }
+                if (was_prev) continue;
+                inline for ([_]i32{ -1, 1 }) |delta| {
+                    if (self.fresh_miss_neighbors_n >= p1_max_fresh_neighbors) break;
+                    const cand_i: i64 = @as(i64, pg) + delta;
+                    if (cand_i >= 0 and cand_i < @as(i64, page_count)) {
+                        const cand: u32 = @intCast(cand_i);
+                        var dup = false;
+                        for (self.fresh_miss_neighbors[0..self.fresh_miss_neighbors_n]) |e| {
+                            if (e == cand) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            self.fresh_miss_neighbors[self.fresh_miss_neighbors_n] = cand;
+                            self.fresh_miss_neighbors_n += 1;
+                        }
+                    }
+                }
+                if (self.fresh_miss_neighbors_n >= p1_max_fresh_neighbors) break;
+            }
+        }
         const save_n: u32 = @min(n_unique, self.prev_cap);
         @memcpy(self.prev_pages_buf[hist_idx * self.prev_cap ..][0..save_n], self.dedup_pages[0..save_n]);
         self.prev_pages_len[hist_idx] = save_n;

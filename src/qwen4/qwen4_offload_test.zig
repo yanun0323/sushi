@@ -971,7 +971,8 @@ test "qwen4 offload: 4096-tok chunked prefill append with post-append fence and 
     try rt.beginRequest(0, 1, null);
 
     // Mirror `qwen4OffloadAppendChunked` exact chunking + `signalAppendFence` + `commitAppendFenced`.
-    const max_blks_by_frames: usize = (qwen4_offload.max_tail_frames - 2) * @as(usize, layout.blocks_per_slab);
+    const frame_cap: usize = @min(qwen4_offload.max_tail_frames - 2, @max(@as(usize, rt.n_slabs) / 8, 8));
+    const max_blks_by_frames: usize = frame_cap * @as(usize, layout.blocks_per_slab);
     const max_blks: usize = @min(qwen4_offload.max_tail_blocks - 1, max_blks_by_frames);
     const max_chunk: usize = @max(max_blks * @as(usize, layout.ratio), layout.ratio);
 
@@ -1463,5 +1464,94 @@ test "qwen4 offload: mixed-page_tokens MTP rollback (kv8 trunk + BF16 MTP) cause
         try testing.expect(rt.manager.pool.isResident(.{ .req_slot = 0, .layer = 1, .req_gen = 1, .page_id = @intCast(pg) }));
     }
 
+    _ = try rt.endRequest(0, null);
+}
+
+test "qwen4 offload: hydrateBenchLayer bulk-hydrates SSD KV and GPU decode gathers scattered blocks cleanly" {
+    try api.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const hq: c_int = 16;
+    const hkv: c_int = 2;
+    const hd: c_int = 256;
+    const ratio: c_int = 4;
+    const kv_cfg = KVQuantConfig.affine(8);
+    const layout = try SlabLayout.init(@intCast(hkv), @intCast(hd), 8, @intCast(ratio));
+
+    const rt = try qwen4_offload.Runtime.create(testing.allocator, .{
+        .hkv = @intCast(hkv),
+        .head_dim = @intCast(hd),
+        .ratio = @intCast(ratio),
+        .trunk_kv = kv_cfg,
+        .offloaded_layers = 1,
+        .geometry = .{
+            .page_bytes = layout.page_bytes,
+            .page_tokens = @intCast(layout.page_tokens),
+            .offloaded_layers = 1,
+            .pinned_tail_slabs_per_layer = 2,
+            .max_unique_pages_per_window = 32,
+            .max_pinned_windows = 1,
+        },
+        .n_slabs = 48,
+        .max_slots = 1,
+        .dir = dir,
+        .lru_headroom_slabs = 4,
+        .keep_unsealed_tails = 2,
+        .entries_per_window = 512,
+        .max_tail_rows_per_window = 16,
+    });
+    defer rt.destroy();
+    try rt.beginRequest(0, 1, null);
+
+    var prng = std.Random.DefaultPrng.init(0x800F_A571);
+    const rnd = prng.random();
+    const seed_len: usize = 120; // 10 kv8 pages
+    const target_len: usize = 1208; // 100 full pages + 8-token partial tail (2x pool capacity -> real SSD reads!)
+    const k_seed = try makeBf16Tensor(rnd, &.{ 1, hkv, @intCast(seed_len), hd });
+    defer _ = mlx.mlx_array_free(k_seed);
+    const v_seed = try makeBf16Tensor(rnd, &.{ 1, hkv, @intCast(seed_len), hd });
+    defer _ = mlx.mlx_array_free(v_seed);
+    try appendTokensToOffload(rt, 0, 0, k_seed, v_seed, seed_len, 60);
+
+    const written = try rt.hydrateBenchLayer(0, 0, target_len, s);
+    try testing.expectEqual(@as(u64, 90) * @as(u64, layout.page_bytes), written);
+    try testing.expectEqual(target_len, rt.layerState(0, 0).pos);
+
+    // Decode 1 query row attending to 16 scattered blocks spanning pages 0..99 (forcing SSD preads!).
+    const q = try makeBf16Tensor(rnd, &.{ 1, hq, 1, hd });
+    defer _ = mlx.mlx_array_free(q);
+    var blk_ids: [16]i32 = .{ 0, 15, 31, 47, 63, 79, 95, 111, 127, 159, 191, 223, 255, 271, 287, 299 };
+    const blk_arr = try mlx.newData(&blk_ids, &.{ 1, 1, 16 }, .int32);
+    defer _ = mlx.mlx_array_free(blk_arr);
+
+    var rw = try rt.scheduleResolve(&.{.{
+        .req_slot = 0,
+        .layer_ord = 0,
+        .kind = .rows,
+        .rows = 1,
+        .cols = 16,
+        .logical_kL = @intCast(target_len),
+        .blocks_arr = blk_arr,
+        .is_prefill = false,
+    }});
+    defer rw.deinit();
+    try rt.waitReady(rw.seq);
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const out = (try qwen4_qsa_gather.gatherQsa256Slab(s, q, rt.slab_pool_arr, scale, rw.phys_arrs[0], rw.tail_arrs[0], layout.metaHeader(@intCast(target_len), @intCast(rt.n_slabs)), layout.bits, ratio)) orelse return error.TestUnexpectedResult;
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    const st = rt.stats();
+    try testing.expectEqual(@as(u64, 0), st.worker_errors);
+    try testing.expect(st.preads > 0);
     _ = try rt.endRequest(0, null);
 }

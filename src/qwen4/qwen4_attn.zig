@@ -1557,7 +1557,8 @@ fn qwen4OffloadAppendChunked(
 ) !void {
     const sh = mlx.getShape(k_in);
     const layout = rt.layoutFor(layer_ord);
-    const max_blks_by_frames: usize = (@as(usize, OffloadRt.tail_frames_max) - 2) * @as(usize, layout.blocks_per_slab);
+    const frame_cap: usize = @min(@as(usize, OffloadRt.tail_frames_max) - 2, @max(@as(usize, rt.n_slabs) / 8, 8));
+    const max_blks_by_frames: usize = frame_cap * @as(usize, layout.blocks_per_slab);
     const max_blks: usize = @min(@as(usize, OffloadRt.tail_blocks_max) - 1, max_blks_by_frames);
     const max_chunk: usize = @max(max_blks * @as(usize, layout.ratio), layout.ratio);
     var off: usize = 0;

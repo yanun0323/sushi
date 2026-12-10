@@ -1055,6 +1055,27 @@ test "store: write, coalesce under the flush cap, read back with CRC verificatio
     try testing.expectError(error.BadChecksum, d.readAt(loc, &got));
 }
 
+test "store: file offsets are u64 and stay exact past 4 GiB (sparse delta file)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rb);
+    var gov: governor_mod.Governor = .{};
+    var st = try testStore(root, &gov);
+    defer st.close();
+    const d = try st.createDelta(0, 1, null, 0);
+    defer d.destroy();
+    // Pretend 1.1 Mi pages (4.3 GiB of 4 KiB pages) were already appended: the next pages land past the 4 GiB mark.
+    d.file_pages = 1_100_000;
+    const r = try writePages(d, 1, 0, 5, true);
+    try testing.expectEqual(@as(usize, 5), r.written);
+    try testing.expectEqual(@as(u32, 1_100_000), r.first_file_idx);
+    const loc = d.locate(1, 3).?;
+    try testing.expect(loc.offset > (@as(u64, 1) << 32));
+    try testing.expectEqual(header_bytes + @as(u64, 1_100_003) * page_bytes, loc.offset);
+    for (0..5) |p| try expectPage(d, 1, @intCast(p));
+}
+
 test "store: pwrite chunks never exceed 256 KiB even for a huge batch" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
