@@ -190,7 +190,9 @@ pub const ArenaAt = struct {
 };
 
 /// A load on the ledger's choice: the room it is made in (`static_bill.open`) and its arena at each candidate.
-pub const LedgerChoice = struct { room: u64, arena: ArenaAt };
+/// `kv_slab`: the SSD KV-offload slab pool the load will hold (`kv_offload` pinned-tail + LRU frames) when it is not yet
+/// in `room`'s `held` count; deducted once, whatever the chunk, so the choice stays monotonic in `room`.
+pub const LedgerChoice = struct { room: u64, arena: ArenaAt, kv_slab: u64 = 0 };
 
 /// A static-bill load whose room holds no chunk even with no arena is refused by name before it records its plans
 /// (`refusedBeforePlans`); any other load goes on to record them.

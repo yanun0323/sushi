@@ -309,6 +309,18 @@ Options:
                         across restarts instead of recomputed. 0/off
                         disables the tier; with RAM retention also off
                         (the default) that ends all prefix reuse.
+  --kv-offload <mode>  Spill KV-cache pages to the SSD and prefetch them behind decode
+                      so long contexts at high concurrency fit in RAM: auto (default:
+                      activates only when --ctx-size x --max-concurrent exceeds RAM
+                      headroom), on (always; refuse load if no offload slab fits),
+                      or off. Archs with no offloadable KV ignore it. Outranks
+                      model-settings.json `server.kv_offload`.
+  --kv-offload-ram-gb <n>
+                      RAM slab pool for offloaded KV pages, in GiB (0.1..512.0, one
+                      decimal digit; default 0 = auto-size from free headroom).
+  --kv-offload-dir <path>
+                      Directory for the offloaded KV page files (kvp/); default: under
+                      the prefix-cache disk dir (SUSHI_PREFIX_CACHE_DIR).
   --ssm-checkpoint-max <n>
                       Cap on SSM checkpoint states held in memory per
                         cache entry (default: 16). The first and the

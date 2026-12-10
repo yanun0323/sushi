@@ -264,6 +264,7 @@ pub const test_domains = [_]TestDomain{
         .steps = &.{
             .{ .name = "test-kernels-stock", .files = &.{ "tensor/stock_test", "tensor/core_test" }, .run_gib = 4, .weight = 40 },
             .{ .name = "test-kernels-nax", .files = &.{ "affine_int8_nax", "fp8_int8_nax", "verify_moe", "verify_qmm", "nax_gate" }, .run_gib = 4, .weight = 35 },
+            .{ .name = "test-kv-offload-gpu", .files = &.{"kv_offload_gpu_test"}, .run_gib = 2, .lane = .gpu, .weight = 10 },
             .{ .name = "test-kernels-core", .rest = true, .run_gib = 4, .weight = 30 },
             .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_f16_tests, .run_gib = 2, .weight = 16 },
             .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_bf16_tests, .run_gib = 2, .weight = 25 },

@@ -13,6 +13,7 @@ const prefix_policy = @import("prefix_policy.zig");
 const loop_spec = @import("loop_spec.zig");
 const mcp_http_server = @import("mcp/http_server.zig");
 const script_ban = @import("text/script_ban.zig");
+const kv_offload_types = @import("kv_offload/types.zig");
 
 const ModelRegistry = model_registry_mod.ModelRegistry;
 
@@ -496,6 +497,81 @@ pub fn banScriptFile() ?script_ban.Script {
 
 pub fn activeBanScript() setting_source.Setting(script_ban.Script) {
     return model_settings.banScript(ban_script_flag, banScriptFile());
+}
+
+/// `--kv-offload` as given; null = not passed, so `server.kv_offload`, else `auto` decides.
+pub var kv_offload_flag: ?kv_offload_types.Mode = null;
+/// `--kv-offload-ram-gb` as given, in tenths of GiB (`0` = auto); null = not passed.
+pub var kv_offload_ram_flag_tenths: ?u32 = null;
+/// `--kv-offload-dir` as given (borrows argv); null = not passed.
+pub var kv_offload_dir_flag: ?[]const u8 = null;
+
+const no_kv_offload_file: u8 = std.math.maxInt(u8);
+const no_kv_offload_ram_file: u32 = std.math.maxInt(u32);
+var kv_offload_file = std.atomic.Value(u8).init(no_kv_offload_file);
+var kv_offload_ram_file = std.atomic.Value(u32).init(no_kv_offload_ram_file);
+var kv_offload_dir_mu: std.Io.Mutex = .init;
+var kv_offload_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+var kv_offload_dir_len: usize = 0;
+
+/// The saved `server.kv_offload`, read at each model load; the settings API updates it while serving.
+pub fn setKvOffloadFile(m: ?kv_offload_types.Mode) void {
+    kv_offload_file.store(if (m) |v| @backingInt(v) else no_kv_offload_file, .monotonic);
+}
+
+pub fn kvOffloadFile() ?kv_offload_types.Mode {
+    const raw = kv_offload_file.load(.monotonic);
+    if (raw == no_kv_offload_file) return null;
+    return std.enums.fromInt(kv_offload_types.Mode, raw);
+}
+
+/// The saved `server.kv_offload_ram_gb` in tenths of GiB (`0` = auto); null = the file says nothing.
+pub fn setKvOffloadRamFile(tenths: ?u32) void {
+    kv_offload_ram_file.store(tenths orelse no_kv_offload_ram_file, .monotonic);
+}
+
+pub fn kvOffloadRamFile() ?u32 {
+    const raw = kv_offload_ram_file.load(.monotonic);
+    return if (raw == no_kv_offload_ram_file) null else raw;
+}
+
+/// The saved `server.kv_offload_dir` (absolute path); null clears it. Paths past `max_path_bytes` are dropped.
+pub fn setKvOffloadDirFile(io: std.Io, dir: ?[]const u8) void {
+    kv_offload_dir_mu.lockUncancelable(io);
+    defer kv_offload_dir_mu.unlock(io);
+    kv_offload_dir_len = 0;
+    if (dir) |d| if (d.len <= kv_offload_dir_buf.len) {
+        @memcpy(kv_offload_dir_buf[0..d.len], d);
+        kv_offload_dir_len = d.len;
+    };
+}
+
+/// Copies the saved `server.kv_offload_dir` into `out_buf`; null when unset.
+pub fn kvOffloadDirFile(io: std.Io, out_buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    kv_offload_dir_mu.lockUncancelable(io);
+    defer kv_offload_dir_mu.unlock(io);
+    if (kv_offload_dir_len == 0) return null;
+    @memcpy(out_buf[0..kv_offload_dir_len], kv_offload_dir_buf[0..kv_offload_dir_len]);
+    return out_buf[0..kv_offload_dir_len];
+}
+
+pub fn activeKvOffloadMode() setting_source.Setting(kv_offload_types.Mode) {
+    return model_settings.kvOffloadMode(kv_offload_flag, kvOffloadFile());
+}
+
+pub fn activeKvOffloadRamTenths() setting_source.Setting(u32) {
+    return model_settings.kvOffloadRamTenths(kv_offload_ram_flag_tenths, kvOffloadRamFile());
+}
+
+/// Effective offload directory (`--kv-offload-dir` > `server.kv_offload_dir`); null = default placement.
+pub fn activeKvOffloadDir(io: std.Io, out_buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    if (kv_offload_dir_flag) |d| return d;
+    return kvOffloadDirFile(io, out_buf);
+}
+
+/// The resolved offload `Config` for a load; `dir` borrows from `dir_buf` or argv.
+pub fn activeKvOffloadConfig(io: std.Io, dir_buf: *[std.fs.max_path_bytes]u8) kv_offload_types.Config {
+    return model_settings.kvOffloadConfig(activeKvOffloadMode().value, activeKvOffloadRamTenths().value, activeKvOffloadDir(io, dir_buf));
 }
 
 /// Extra headroom kept unplanned under the enforced wired limit (default `0 GiB` = auto: leave `GPU_FLOOR_SLACK_BYTES`

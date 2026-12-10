@@ -30,6 +30,7 @@ const flag_value = @import("flag_value.zig");
 const loop_spec = @import("loop_spec.zig");
 const wired_pin = @import("wired_pin.zig");
 const script_ban = @import("text/script_ban.zig");
+const kv_offload_types = @import("kv_offload/types.zig");
 const log = @import("log.zig");
 const sleep_inhibit_mod = @import("sleep_inhibit.zig");
 const parent_watch = @import("parent_watch.zig");
@@ -127,6 +128,9 @@ pub const LaunchArgs = struct {
     ssd_budget_bytes: u64 = 0,
     loop: loop_spec.LoopSpec = .{},
     ban_script_flag: ?script_ban.Script = null,
+    kv_offload_flag: ?kv_offload_types.Mode = null,
+    kv_offload_ram_tenths: ?u32 = null,
+    kv_offload_dir_flag: ?[]const u8 = null,
     run_opts: cli_mod.ReplOptions = .{},
 
     pub fn launchServe(self: *const LaunchArgs) LaunchServe {
@@ -632,6 +636,25 @@ pub fn tryParseLaunchArgs(
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--ban-script: expected one of {{off, cjk}}; got '{s}'", .{args[i]}) };
                     };
                 },
+                .kv_offload => {
+                    i += 1;
+                    out.kv_offload_flag = settings_schema.parseKvOffloadMode(args[i]) orelse {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--kv-offload: expected one of {{auto, off, on}}; got '{s}'", .{args[i]}) };
+                    };
+                },
+                .kv_offload_ram_gb => {
+                    i += 1;
+                    out.kv_offload_ram_tenths = settings_schema.parseKvOffloadRamCli(args[i]) orelse {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--kv-offload-ram-gb: expected 0 (auto) or a number in 0.1..512.0 with at most 1 decimal digit; got '{s}'", .{args[i]}) };
+                    };
+                },
+                .kv_offload_dir => {
+                    i += 1;
+                    if (!settings_schema.isValidKvOffloadDirCli(args[i])) {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--kv-offload-dir: expected a non-empty directory path; got '{s}'", .{args[i]}) };
+                    }
+                    out.kv_offload_dir_flag = args[i];
+                },
             }
         } else if (removedFlagRefusal(arg)) |line| {
             return .{ .refused = ParseDiagnostic.fmt(.removed_flag, "{s}", .{line}) };
@@ -764,6 +787,9 @@ pub fn tryValidateAndFinalize(
     server_state.mcp_root_locked = parsed.mcp_root != null;
     server_state.fast_model_flag = parsed.fast_model_flag;
     server_state.ban_script_flag = parsed.ban_script_flag;
+    server_state.kv_offload_flag = parsed.kv_offload_flag;
+    server_state.kv_offload_ram_flag_tenths = parsed.kv_offload_ram_tenths;
+    server_state.kv_offload_dir_flag = parsed.kv_offload_dir_flag;
     pinLaunchFlags(.{
         .ctx_size = parsed.ctx_size,
         .kv_quant = if (parsed.kv_quant_flag) |q| q.wireName() else null,
@@ -783,6 +809,9 @@ pub fn tryValidateAndFinalize(
         .serve_default_max_tokens = parsed.serve_default_max_tokens,
         .loop = parsed.loop,
         .ban_script = parsed.ban_script_flag,
+        .kv_offload = parsed.kv_offload_flag,
+        .kv_offload_ram_tenths = parsed.kv_offload_ram_tenths,
+        .kv_offload_dir = parsed.kv_offload_dir_flag,
     });
     if (dflash_mod.drafter_min_depth) |lo| if (dflash_mod.drafter_max_depth) |hi| if (lo > hi) {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--drafter-min-depth {d} is above --drafter-max-depth {d}", .{ lo, hi }) };
@@ -849,6 +878,9 @@ pub fn pinLaunchFlags(given: struct {
     serve_default_max_tokens: u32 = 0,
     loop: loop_spec.LoopSpec = .{},
     ban_script: ?script_ban.Script = null,
+    kv_offload: ?kv_offload_types.Mode = null,
+    kv_offload_ram_tenths: ?u32 = null,
+    kv_offload_dir: ?[]const u8 = null,
 }) void {
     const locks = &model_settings_mod.launch_locks;
     if (given.ctx_size > 0) locks.modelMut("ctx_size").pin("{d}", .{given.ctx_size});
@@ -904,6 +936,9 @@ pub fn pinLaunchFlags(given: struct {
     if (given.no_continue_after_thought) locks.continue_after_thought.pin("--no-continue-after-thought", .{});
     if (given.hf_cache) locks.hf_cache.pin("--hf-cache", .{});
     if (given.ban_script) |s| locks.ban_script.pin("{s}", .{s.wireName()});
+    if (given.kv_offload) |m| locks.kv_offload.pin("{s}", .{@tagName(m)});
+    if (given.kv_offload_ram_tenths) |t| locks.kv_offload_ram_gb.pin("{d}.{d}", .{ t / 10, t % 10 });
+    if (given.kv_offload_dir) |d| locks.kv_offload_dir.pin("{s}", .{d});
     if (given.no_update_check) {
         locks.update_check.pin("--no-update-check", .{});
         locks.pack_update_check.pin("--no-update-check", .{});
@@ -1740,4 +1775,52 @@ test "launch flags: --ban-script parses off|cjk, rejects invalid values, and pin
     model_settings_mod.launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expect(!model_settings_mod.launch_locks.ban_script.set);
+}
+
+test "launch flags: --kv-offload, --kv-offload-ram-gb and --kv-offload-dir parse, reject bad values, and pin their server locks" {
+    const a = std.testing.allocator;
+    const saved_locks = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved_locks;
+
+    const r_ok = tryParseLaunchArgs(a, std.testing.io, &.{ "sushi", "--kv-offload", "on", "--kv-offload-ram-gb", "12.5", "--kv-offload-dir", "/tmp/kvo" }, 1);
+    try std.testing.expectEqual(@as(?kv_offload_types.Mode, .on), r_ok.ok.kv_offload_flag);
+    try std.testing.expectEqual(@as(?u32, 125), r_ok.ok.kv_offload_ram_tenths);
+    try std.testing.expectEqualStrings("/tmp/kvo", r_ok.ok.kv_offload_dir_flag.?);
+    for ([_][]const u8{ "auto", "off", "on" }) |word| {
+        const r = tryParseLaunchArgs(a, std.testing.io, &.{ "sushi", "--kv-offload", word }, 1);
+        try std.testing.expectEqualStrings(word, @tagName(r.ok.kv_offload_flag.?));
+    }
+    const r_zero = tryParseLaunchArgs(a, std.testing.io, &.{ "sushi", "--kv-offload-ram-gb", "0" }, 1);
+    try std.testing.expectEqual(@as(?u32, 0), r_zero.ok.kv_offload_ram_tenths);
+
+    const bad = [_][]const []const u8{
+        &.{ "sushi", "--kv-offload", "maybe" },
+        &.{ "sushi", "--kv-offload-ram-gb", "1.25" },
+        &.{ "sushi", "--kv-offload-ram-gb", "513" },
+        &.{ "sushi", "--kv-offload-ram-gb", "-1" },
+        &.{ "sushi", "--kv-offload-dir", "" },
+    };
+    for (bad) |argv| {
+        const r = tryParseLaunchArgs(a, std.testing.io, argv, 1);
+        try std.testing.expect(r == .refused);
+        try std.testing.expectEqual(ParseDiagnostic.Kind.bad_value, r.refused.kind);
+        try std.testing.expect(std.mem.indexOf(u8, r.refused.message(), "--kv-offload") != null);
+    }
+    for ([_][]const []const u8{ &.{ "sushi", "--kv-offload" }, &.{ "sushi", "--kv-offload-ram-gb" }, &.{ "sushi", "--kv-offload-dir" } }) |argv| {
+        const r = tryParseLaunchArgs(a, std.testing.io, argv, 1);
+        try std.testing.expect(r == .refused);
+        try std.testing.expectEqual(ParseDiagnostic.Kind.missing_value, r.refused.kind);
+    }
+
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .kv_offload = .on, .kv_offload_ram_tenths = 125, .kv_offload_dir = "/tmp/kvo" });
+    try std.testing.expectEqualStrings("on", model_settings_mod.launch_locks.kv_offload.text());
+    try std.testing.expectEqualStrings("12.5", model_settings_mod.launch_locks.kv_offload_ram_gb.text());
+    try std.testing.expectEqualStrings("/tmp/kvo", model_settings_mod.launch_locks.kv_offload_dir.text());
+
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.kv_offload.set);
+    try std.testing.expect(!model_settings_mod.launch_locks.kv_offload_ram_gb.set);
+    try std.testing.expect(!model_settings_mod.launch_locks.kv_offload_dir.set);
 }
