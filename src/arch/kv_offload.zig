@@ -6,8 +6,9 @@
 //! `PageGeometry`) until it declares the optional decl below.
 //!
 //! An architecture's `arch.zig` may declare an optional `pub const kv_offload = struct { ... }` with:
-//! - `pub fn pageGeometry(config: *const model.ModelConfig) types.PageGeometry` — the offloadable
-//!   per-layer page geometry (`offloaded_layers == 0` means "nothing offloadable");
+//! - `pub fn pageGeometry(config: *const model.ModelConfig, kv_bits: u8) types.PageGeometry` — the offloadable
+//!   per-layer page geometry at the KV width `kv_bits` (`16` = BF16, else the affine width); `offloaded_layers == 0`
+//!   means "nothing offloadable". An arch re-exports a host-tier `kv_offload` struct from its MLX-free bill file;
 //! - `pub const policy: types.Policy` — the scheduling policy the arch drives (default
 //!   `.host_predictive_exact`).
 const std = @import("std");
@@ -34,8 +35,8 @@ pub fn KvOffloadTraits(comptime t: registry.Tag) type {
         pub const declared = hasKvOffload(t);
         pub const policy: types.Policy = if (hasDecl(t, "policy")) registry.Mod(t).kv_offload.policy else .host_predictive_exact;
 
-        pub fn pageGeometry(config: *const model.ModelConfig) types.PageGeometry {
-            if (comptime hasDecl(t, "pageGeometry")) return registry.Mod(t).kv_offload.pageGeometry(config);
+        pub fn pageGeometry(config: *const model.ModelConfig, kv_bits: u8) types.PageGeometry {
+            if (comptime hasDecl(t, "pageGeometry")) return registry.Mod(t).kv_offload.pageGeometry(config, kv_bits);
             return .{};
         }
     };
@@ -43,16 +44,16 @@ pub fn KvOffloadTraits(comptime t: registry.Tag) type {
 
 /// Page geometry for `config`'s architecture; empty (`offloaded_layers == 0`) when the arch is
 /// unknown, disabled in this build, or declares no `kv_offload` support.
-pub fn pageGeometry(config: *const model.ModelConfig) types.PageGeometry {
+pub fn pageGeometry(config: *const model.ModelConfig, kv_bits: u8) types.PageGeometry {
     const tag = arch_config.tagOf(config) orelse return .{};
     return switch (tag) {
-        inline else => |t| KvOffloadTraits(t).pageGeometry(config),
+        inline else => |t| KvOffloadTraits(t).pageGeometry(config, kv_bits),
     };
 }
 
 /// Whether `config`'s architecture has anything offloadable to SSD.
 pub fn supported(config: *const model.ModelConfig) bool {
-    return pageGeometry(config).offloaded_layers != 0;
+    return pageGeometry(config, 16).offloaded_layers != 0;
 }
 
 /// Scheduling policy for `config`'s architecture (`.host_predictive_exact` for unsupported archs).
@@ -67,13 +68,13 @@ test "arch/kv_offload: every enabled arch defaults to unsupported empty geometry
     const testing = std.testing;
     const unknown: model.ModelConfig = .{ .model_type = "unknown_dense_test" };
     try testing.expect(!supported(&unknown));
-    try testing.expectEqual(@as(u16, 0), pageGeometry(&unknown).offloaded_layers);
+    try testing.expectEqual(@as(u16, 0), pageGeometry(&unknown, 16).offloaded_layers);
     inline for (tags) |t| {
         const cfg: model.ModelConfig = .{ .model_type = registry.Mod(t).model_types[0] };
         const Tr = KvOffloadTraits(t);
         if (comptime !Tr.declared) {
             try testing.expect(!supported(&cfg));
-            try testing.expectEqual(types.PageGeometry{}, pageGeometry(&cfg));
+            try testing.expectEqual(types.PageGeometry{}, pageGeometry(&cfg, 8));
             try testing.expectEqual(types.Policy.host_predictive_exact, policyOf(&cfg));
         }
     }

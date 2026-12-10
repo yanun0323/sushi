@@ -216,6 +216,164 @@ const KvpHeader = struct {
     }
 };
 
+/// Opens `<root>/kvp/` as a directory descriptor, `O_NOFOLLOW` on the leaf (`root` itself may be a symlink to
+/// another volume, the operator's choice). With `create` the directory (and `root`) is made when missing; without,
+/// a missing one is `error.NotFound`. A symlink or a file squatting on the name is `SymlinkRejected` / `DirInvalid`.
+/// The caller closes the descriptor.
+pub fn openKvpDirFd(root: []const u8, create: bool) Error!c_int {
+    if (create) io_util.makeDirPath(ioNow(), root) catch return error.DirInvalid;
+    var rootz: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (root.len >= rootz.len) return error.NameTooLong;
+    @memcpy(rootz[0..root.len], root);
+    rootz[root.len] = 0;
+    const root_fd = c.open(&rootz, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, @as(c.mode_t, 0));
+    if (root_fd < 0) return if (errnoOf(root_fd) == .NOENT) error.NotFound else error.DirInvalid;
+    defer _ = c.close(root_fd);
+    if (create) {
+        const mk = c.mkdirat(root_fd, sub_dir_name, 0o700);
+        if (mk != 0 and errnoOf(mk) != .EXIST) return error.DirInvalid;
+    }
+    const fd = c.openat(root_fd, sub_dir_name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0));
+    if (fd >= 0) return fd;
+    switch (errnoOf(fd)) {
+        .NOENT => return error.NotFound,
+        .LOOP => return error.SymlinkRejected,
+        .NOTDIR => {
+            // A symlink (to a directory or not) or a plain file squats on the name: tell them apart.
+            var linkz: [std.fs.max_path_bytes:0]u8 = undefined;
+            const p = std.fmt.bufPrint(linkz[0 .. linkz.len - 1], "{s}/{s}", .{ root, sub_dir_name }) catch return error.NameTooLong;
+            linkz[p.len] = 0;
+            var tmp: [8]u8 = undefined;
+            if (c.readlink(&linkz, &tmp, tmp.len) >= 0) return error.SymlinkRejected;
+            return error.DirInvalid;
+        },
+        else => return error.DirInvalid,
+    }
+}
+
+/// What a sealed entry's two files say about themselves (no page is read).
+pub const SealedInfo = struct {
+    kvp_bytes: u64,
+    kvi_bytes: u64,
+    base_entry_id: u64,
+    base_pages: u32,
+    file_pages: u32,
+    page_bytes: u32,
+    layers: u32,
+    max_pages: u32,
+
+    pub fn totalBytes(i: SealedInfo) u64 {
+        return i.kvp_bytes + i.kvi_bytes;
+    }
+};
+
+fn openAtNoFollow(dir_fd: c_int, name: [:0]const u8, flags: c.O) Error!c_int {
+    var f = flags;
+    f.NOFOLLOW = true;
+    f.CLOEXEC = true;
+    const fd = c.openat(dir_fd, name.ptr, f, @as(c.mode_t, 0o600));
+    if (fd < 0) return switch (errnoOf(fd)) {
+        .LOOP => error.SymlinkRejected,
+        .EXIST => error.FileExists,
+        .NOENT => error.NotFound,
+        else => error.IoFailed,
+    };
+    configureFd(fd);
+    return fd;
+}
+
+/// Validates the header, footer and lengths of `e<id>.kvp` and the length of `e<id>.kvi` without reading a page or
+/// the index (a full `Store.openBase` does that). Symlinks are refused.
+pub fn statSealed(dir_fd: c_int, entry_id: u64) Error!SealedInfo {
+    var nb: NameBuf = undefined;
+    const fd = try openAtNoFollow(dir_fd, try nameZ(&nb, "e{d}.kvp", .{entry_id}), .{ .ACCMODE = .RDONLY });
+    defer _ = c.close(fd);
+    var hdr_buf: [header_bytes]u8 = undefined;
+    if (!preadAll(fd, &hdr_buf, 0)) return error.Truncated;
+    const hdr = try KvpHeader.decode(&hdr_buf);
+    if (!hdr.sealed) return error.BadMagic;
+    if (hdr.page_bytes < 4096 or hdr.page_bytes % 4096 != 0) return error.BadPageBytes;
+    const total = header_bytes + @as(u64, hdr.file_pages) * hdr.page_bytes + footer_bytes;
+    if ((fileLen(fd) orelse return error.IoFailed) != total) return error.Truncated;
+    var foot: [footer_bytes]u8 = undefined;
+    if (!preadAll(fd, &foot, total - footer_bytes)) return error.Truncated;
+    if (!std.mem.eql(u8, foot[0..8], &foot_magic)) return error.BadMagic;
+    if (rd32(foot[28..]) != crc32c(foot[0..28])) return error.BadChecksum;
+    if (rd32(foot[8..]) != hdr.file_pages or rd64(foot[16..]) != total) return error.BadChecksum;
+    const ifd = try openAtNoFollow(dir_fd, try nameZ(&nb, "e{d}.kvi", .{entry_id}), .{ .ACCMODE = .RDONLY });
+    defer _ = c.close(ifd);
+    const ilen = fileLen(ifd) orelse return error.IoFailed;
+    const want = kvi_header_bytes + @as(u64, hdr.layers) * hdr.max_pages * 4 + @as(u64, hdr.file_pages) * 4 + 4;
+    if (ilen != want) return error.Truncated;
+    return .{
+        .kvp_bytes = total,
+        .kvi_bytes = ilen,
+        .base_entry_id = hdr.base_entry_id,
+        .base_pages = hdr.base_pages,
+        .file_pages = hdr.file_pages,
+        .page_bytes = hdr.page_bytes,
+        .layers = hdr.layers,
+        .max_pages = hdr.max_pages,
+    };
+}
+
+/// True for a live page-file name `live_r<slot>_g<gen>.kvp`: no path separators, nothing else.
+pub fn isLiveName(name: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, "live_r") or !std.mem.endsWith(u8, name, ".kvp")) return false;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return false;
+    const body = name["live_r".len .. name.len - ".kvp".len];
+    const g = std.mem.indexOf(u8, body, "_g") orelse return false;
+    _ = std.fmt.parseInt(u8, body[0..g], 10) catch return false;
+    _ = std.fmt.parseInt(u32, body[g + 2 ..], 10) catch return false;
+    return true;
+}
+
+/// Promotes a live page file to sealed entry `<entry_id>` by `rename()` inside the kvp directory (same volume, zero
+/// bytes copied). The `.kvi` index must already be at its final name (`Delta.seal` writes both; this is for a caller
+/// that sealed the pair itself). A symlink in the source slot is refused.
+pub fn adoptLive(dir_fd: c_int, live_name: []const u8, entry_id: u64) Error!void {
+    if (!isLiveName(live_name) or live_name.len >= 96) return error.InvalidArgument;
+    var from_b: NameBuf = undefined;
+    @memcpy(from_b[0..live_name.len], live_name);
+    from_b[live_name.len] = 0;
+    const from = from_b[0..live_name.len :0];
+    // The source must be a regular file we created, not a planted link.
+    const probe = try openAtNoFollow(dir_fd, from, .{ .ACCMODE = .RDONLY });
+    _ = c.close(probe);
+    var nb: NameBuf = undefined;
+    const to = try nameZ(&nb, "e{d}.kvp", .{entry_id});
+    if (c.renameat(dir_fd, from.ptr, dir_fd, to.ptr) != 0) return error.IoFailed;
+}
+
+/// Undoes `adoptLive` (best effort): `e<id>.kvp` goes back to its live name when the adoption failed a later check.
+pub fn restoreLive(dir_fd: c_int, live_name: []const u8, entry_id: u64) void {
+    if (!isLiveName(live_name) or live_name.len >= 96) return;
+    var from_b: NameBuf = undefined;
+    @memcpy(from_b[0..live_name.len], live_name);
+    from_b[live_name.len] = 0;
+    var nb: NameBuf = undefined;
+    const sealed = nameZ(&nb, "e{d}.kvp", .{entry_id}) catch return;
+    _ = c.renameat(dir_fd, sealed.ptr, dir_fd, from_b[0..live_name.len :0].ptr);
+}
+
+/// Deletes `e<id>.kvp` and `e<id>.kvi` (names, never followed links). Idempotent.
+pub fn unlinkEntry(dir_fd: c_int, entry_id: u64) void {
+    var nb: NameBuf = undefined;
+    if (nameZ(&nb, "e{d}.kvp", .{entry_id})) |n| _ = c.unlinkat(dir_fd, n.ptr, 0) else |_| {}
+    if (nameZ(&nb, "e{d}.kvi", .{entry_id})) |n| _ = c.unlinkat(dir_fd, n.ptr, 0) else |_| {}
+}
+
+/// Read-only descriptors of a sealed entry's two files, both `F_NOCACHE=1`, `F_RDAHEAD=0`, `O_NOFOLLOW`.
+pub const EntryFds = struct { kvp_fd: c_int, kvi_fd: c_int };
+
+pub fn openEntryRO(dir_fd: c_int, entry_id: u64) Error!EntryFds {
+    var nb: NameBuf = undefined;
+    const kvp = try openAtNoFollow(dir_fd, try nameZ(&nb, "e{d}.kvp", .{entry_id}), .{ .ACCMODE = .RDONLY });
+    errdefer _ = c.close(kvp);
+    const kvi = try openAtNoFollow(dir_fd, try nameZ(&nb, "e{d}.kvi", .{entry_id}), .{ .ACCMODE = .RDONLY });
+    return .{ .kvp_fd = kvp, .kvi_fd = kvi };
+}
+
 pub const GcStats = struct {
     removed_tmp: u32 = 0,
     removed_live: u32 = 0,
@@ -243,32 +401,7 @@ pub const Store = struct {
     pub fn open(gpa: std.mem.Allocator, root: []const u8, opts: Options) Error!Store {
         if (opts.page_bytes < 4096 or opts.page_bytes % 4096 != 0 or opts.layers == 0 or opts.max_pages == 0) return error.InvalidArgument;
         _ = std.math.mul(u64, opts.layers, opts.max_pages) catch return error.InvalidArgument;
-        io_util.makeDirPath(ioNow(), root) catch return error.DirInvalid;
-        var rootz: [std.fs.max_path_bytes:0]u8 = undefined;
-        if (root.len >= rootz.len) return error.NameTooLong;
-        @memcpy(rootz[0..root.len], root);
-        rootz[root.len] = 0;
-        const root_fd = c.open(&rootz, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, @as(c.mode_t, 0));
-        if (root_fd < 0) return error.DirInvalid;
-        defer _ = c.close(root_fd);
-        const mk = c.mkdirat(root_fd, sub_dir_name, 0o700);
-        if (mk != 0 and errnoOf(mk) != .EXIST) return error.DirInvalid;
-        const fd = c.openat(root_fd, sub_dir_name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0));
-        if (fd < 0) {
-            switch (errnoOf(fd)) {
-                .LOOP => return error.SymlinkRejected,
-                .NOTDIR => {
-                    // A symlink (to a directory or not) or a plain file squats on the name: tell them apart.
-                    var linkz: [std.fs.max_path_bytes:0]u8 = undefined;
-                    const p = std.fmt.bufPrint(linkz[0 .. linkz.len - 1], "{s}/{s}", .{ root, sub_dir_name }) catch return error.NameTooLong;
-                    linkz[p.len] = 0;
-                    var tmp: [8]u8 = undefined;
-                    if (c.readlink(&linkz, &tmp, tmp.len) >= 0) return error.SymlinkRejected;
-                    return error.DirInvalid;
-                },
-                else => return error.DirInvalid,
-            }
-        }
+        const fd = try openKvpDirFd(root, true);
         return .{
             .gpa = gpa,
             .dir_fd = fd,
@@ -429,9 +562,7 @@ pub const Store = struct {
 
     /// Deletes sealed entry `<id>` (both files). Idempotent.
     pub fn deleteEntry(self: *Store, entry_id: u64) void {
-        var nb: NameBuf = undefined;
-        if (nameZ(&nb, "e{d}.kvp", .{entry_id})) |n| self.unlinkName(n) else |_| {}
-        if (nameZ(&nb, "e{d}.kvi", .{entry_id})) |n| self.unlinkName(n) else |_| {}
+        unlinkEntry(self.dir_fd, entry_id);
     }
 
     /// Bytes `e<id>.kvp` + `e<id>.kvi` occupy, for the disk tier's on-volume accounting; null if absent.
@@ -450,84 +581,89 @@ pub const Store = struct {
 
     // ---------------------------------------------------------------- orphan GC
 
-    /// Removes what no live request or known entry owns: `*.tmp` leftovers, live files whose request is not in
-    /// `live`, and sealed halves (`.kvp` without `.kvi` or the reverse). With `keep_entries` non-null, sealed entries
-    /// outside it go too (the disk tier's index is the owner list). Run at startup.
+    /// Removes what no live request or known entry owns (`gcDir` on this store's directory).
     pub fn gc(self: *Store, live: []const LiveRef, keep_entries: ?[]const u64) Error!GcStats {
-        var names: std.ArrayList([]u8) = .empty;
-        defer {
-            for (names.items) |n| self.gpa.free(n);
-            names.deinit(self.gpa);
-        }
-        var kvp_ids: std.ArrayList(u64) = .empty;
-        defer kvp_ids.deinit(self.gpa);
-        var kvi_ids: std.ArrayList(u64) = .empty;
-        defer kvi_ids.deinit(self.gpa);
-        var stats: GcStats = .{};
-        const io = ioNow();
-        const dir: std.Io.Dir = .{ .handle = self.dir_fd };
-        var it = dir.iterate();
-        while (it.next(io) catch return error.IoFailed) |ent| {
-            const n = ent.name;
-            if (std.mem.endsWith(u8, n, ".tmp")) {
-                try self.queue(&names, n);
-                stats.removed_tmp += 1;
-            } else if (std.mem.startsWith(u8, n, "live_r") and std.mem.endsWith(u8, n, ".kvp")) {
-                if (!liveOwns(live, n)) {
-                    try self.queue(&names, n);
-                    stats.removed_live += 1;
-                }
-            } else if (entryId(n, ".kvp")) |id| {
-                try kvp_ids.append(self.gpa, id);
-            } else if (entryId(n, ".kvi")) |id| {
-                try kvi_ids.append(self.gpa, id);
-            }
-        }
-        var nb: NameBuf = undefined;
-        for (kvp_ids.items) |id| {
-            const paired = std.mem.indexOfScalar(u64, kvi_ids.items, id) != null;
-            const known = if (keep_entries) |k| std.mem.indexOfScalar(u64, k, id) != null else true;
-            if (paired and known) continue;
-            try self.queue(&names, try nameZ(&nb, "e{d}.kvp", .{id}));
-            if (paired) try self.queue(&names, try nameZ(&nb, "e{d}.kvi", .{id}));
-            stats.removed_orphan_entries += 1;
-        }
-        for (kvi_ids.items) |id| {
-            if (std.mem.indexOfScalar(u64, kvp_ids.items, id) != null) continue;
-            try self.queue(&names, try nameZ(&nb, "e{d}.kvi", .{id}));
-            stats.removed_orphan_entries += 1;
-        }
-        for (names.items) |n| {
-            var z: NameBuf = undefined;
-            if (n.len >= z.len) continue;
-            @memcpy(z[0..n.len], n);
-            z[n.len] = 0;
-            self.unlinkName(z[0..n.len :0]);
-        }
-        return stats;
-    }
-
-    fn queue(self: *Store, names: *std.ArrayList([]u8), name: []const u8) Error!void {
-        const copy = try self.gpa.dupe(u8, name);
-        errdefer self.gpa.free(copy);
-        try names.append(self.gpa, copy);
-    }
-
-    fn liveOwns(live: []const LiveRef, name: []const u8) bool {
-        // live_r<slot>_g<gen>.kvp
-        const body = name["live_r".len .. name.len - ".kvp".len];
-        const g = std.mem.indexOf(u8, body, "_g") orelse return false;
-        const slot = std.fmt.parseInt(u8, body[0..g], 10) catch return false;
-        const gen = std.fmt.parseInt(u32, body[g + 2 ..], 10) catch return false;
-        for (live) |l| if (l.req_slot == slot and l.req_gen == gen) return true;
-        return false;
-    }
-
-    fn entryId(name: []const u8, ext: []const u8) ?u64 {
-        if (name.len < 1 + ext.len + 1 or name[0] != 'e' or !std.mem.endsWith(u8, name, ext)) return null;
-        return std.fmt.parseInt(u64, name[1 .. name.len - ext.len], 10) catch null;
+        return gcDir(self.gpa, self.dir_fd, live, keep_entries);
     }
 };
+
+/// Removes what no live request or known entry owns in the kvp directory `dir_fd`: `*.tmp` leftovers, live files
+/// whose request is not in `live`, and sealed halves (`.kvp` without `.kvi` or the reverse). With `keep_entries`
+/// non-null, sealed entries outside it go too (the disk tier's index is the owner list). Run at startup.
+pub fn gcDir(gpa: std.mem.Allocator, dir_fd: c_int, live: []const LiveRef, keep_entries: ?[]const u64) Error!GcStats {
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    var kvp_ids: std.ArrayList(u64) = .empty;
+    defer kvp_ids.deinit(gpa);
+    var kvi_ids: std.ArrayList(u64) = .empty;
+    defer kvi_ids.deinit(gpa);
+    var stats: GcStats = .{};
+    const io = ioNow();
+    const dir: std.Io.Dir = .{ .handle = dir_fd };
+    var it = dir.iterate();
+    while (it.next(io) catch return error.IoFailed) |ent| {
+        const n = ent.name;
+        if (std.mem.endsWith(u8, n, ".tmp")) {
+            try queueName(gpa, &names, n);
+            stats.removed_tmp += 1;
+        } else if (std.mem.startsWith(u8, n, "live_r") and std.mem.endsWith(u8, n, ".kvp")) {
+            if (!liveOwns(live, n)) {
+                try queueName(gpa, &names, n);
+                stats.removed_live += 1;
+            }
+        } else if (entryIdOf(n, ".kvp")) |id| {
+            try kvp_ids.append(gpa, id);
+        } else if (entryIdOf(n, ".kvi")) |id| {
+            try kvi_ids.append(gpa, id);
+        }
+    }
+    var nb: NameBuf = undefined;
+    for (kvp_ids.items) |id| {
+        const paired = std.mem.indexOfScalar(u64, kvi_ids.items, id) != null;
+        const known = if (keep_entries) |k| std.mem.indexOfScalar(u64, k, id) != null else true;
+        if (paired and known) continue;
+        try queueName(gpa, &names, try nameZ(&nb, "e{d}.kvp", .{id}));
+        if (paired) try queueName(gpa, &names, try nameZ(&nb, "e{d}.kvi", .{id}));
+        stats.removed_orphan_entries += 1;
+    }
+    for (kvi_ids.items) |id| {
+        if (std.mem.indexOfScalar(u64, kvp_ids.items, id) != null) continue;
+        try queueName(gpa, &names, try nameZ(&nb, "e{d}.kvi", .{id}));
+        stats.removed_orphan_entries += 1;
+    }
+    for (names.items) |n| {
+        var z: NameBuf = undefined;
+        if (n.len >= z.len) continue;
+        @memcpy(z[0..n.len], n);
+        z[n.len] = 0;
+        _ = c.unlinkat(dir_fd, z[0..n.len :0].ptr, 0);
+    }
+    return stats;
+}
+
+fn queueName(gpa: std.mem.Allocator, names: *std.ArrayList([]u8), name: []const u8) Error!void {
+    const copy = try gpa.dupe(u8, name);
+    errdefer gpa.free(copy);
+    try names.append(gpa, copy);
+}
+
+fn liveOwns(live: []const LiveRef, name: []const u8) bool {
+    // live_r<slot>_g<gen>.kvp
+    const body = name["live_r".len .. name.len - ".kvp".len];
+    const g = std.mem.indexOf(u8, body, "_g") orelse return false;
+    const slot = std.fmt.parseInt(u8, body[0..g], 10) catch return false;
+    const gen = std.fmt.parseInt(u32, body[g + 2 ..], 10) catch return false;
+    for (live) |l| if (l.req_slot == slot and l.req_gen == gen) return true;
+    return false;
+}
+
+fn entryIdOf(name: []const u8, ext: []const u8) ?u64 {
+    if (name.len < 1 + ext.len + 1 or name[0] != 'e' or !std.mem.endsWith(u8, name, ext)) return null;
+    return std.fmt.parseInt(u64, name[1 .. name.len - ext.len], 10) catch null;
+}
 
 /// A sealed, immutable entry opened read-only, with its base chain.
 pub const Base = struct {
@@ -1230,4 +1366,55 @@ test "store: abandon removes the live file; deleteEntry removes both halves" {
     try testing.expect(!pathExists(root, "e3.kvp") and !pathExists(root, "e3.kvi"));
     st.deleteEntry(3); // idempotent
     try testing.expect(st.entryDiskBytes(3) == null);
+}
+
+test "store: statSealed reads a sealed pair's sizes and chain without a page read; adoptLive renames; restoreLive undoes; links refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rb);
+    var gov: governor_mod.Governor = .{};
+    var st = try testStore(root, &gov);
+    defer st.close();
+    {
+        const d = try st.createDelta(0, 1, null, 0);
+        defer d.destroy();
+        _ = try writePages(d, 0, 0, 10, false);
+        _ = try d.seal(11);
+    }
+    const base = try st.openBase(11);
+    {
+        const d = try st.createDelta(1, 2, base, 6);
+        defer d.destroy();
+        _ = try writePages(d, 1, 6, 3, false);
+        _ = try d.seal(12);
+    }
+    const info_a = try statSealed(st.dir_fd, 11);
+    try testing.expectEqual(@as(u64, 0), info_a.base_entry_id);
+    try testing.expectEqual(@as(u32, 10), info_a.file_pages);
+    try testing.expectEqual(st.entryDiskBytes(11).?, info_a.totalBytes());
+    const info_b = try statSealed(st.dir_fd, 12);
+    try testing.expectEqual(@as(u64, 11), info_b.base_entry_id);
+    try testing.expectEqual(@as(u32, 6), info_b.base_pages);
+    try testing.expectError(error.NotFound, statSealed(st.dir_fd, 13));
+    // The dir-level helpers agree with the Store's.
+    const fds = try openEntryRO(st.dir_fd, 11);
+    _ = c.close(fds.kvp_fd);
+    _ = c.close(fds.kvi_fd);
+    // Live-name promotion: rename e12.kvp to a live name, adopt it back as e20 (index copied to e20.kvi by hand).
+    try testing.expect(isLiveName("live_r3_g77.kvp"));
+    try testing.expect(!isLiveName("live_r3_g77.kvp/../x") and !isLiveName("e1.kvp") and !isLiveName("live_rx_g1.kvp"));
+    var nb: NameBuf = undefined;
+    const e12 = try nameZ(&nb, "e12.kvp", .{});
+    try testing.expectEqual(@as(c_int, 0), c.renameat(st.dir_fd, e12.ptr, st.dir_fd, "live_r3_g77.kvp"));
+    var nb2: NameBuf = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.renameat(st.dir_fd, (try nameZ(&nb2, "e12.kvi", .{})).ptr, st.dir_fd, "e20.kvi"));
+    try adoptLive(st.dir_fd, "live_r3_g77.kvp", 20);
+    try testing.expect(!pathExists(root, "live_r3_g77.kvp") and pathExists(root, "e20.kvp"));
+    _ = try statSealed(st.dir_fd, 20);
+    restoreLive(st.dir_fd, "live_r3_g77.kvp", 20);
+    try testing.expect(pathExists(root, "live_r3_g77.kvp") and !pathExists(root, "e20.kvp"));
+    try testing.expectError(error.InvalidArgument, adoptLive(st.dir_fd, "../x.kvp", 20));
+    unlinkEntry(st.dir_fd, 11);
+    try testing.expect(!pathExists(root, "e11.kvp") and !pathExists(root, "e11.kvi"));
 }

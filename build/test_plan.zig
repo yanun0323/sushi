@@ -255,6 +255,10 @@ pub const test_domains = [_]TestDomain{
         .run_gib = 3,
         .env = step5_tf32_off,
         .weight = 10,
+        .steps = &.{
+            .{ .name = "test-step5-kv-offload", .files = &.{"step5/step5_offload_test"}, .run_gib = 2, .lane = .gpu, .weight = 10 },
+            .{ .name = "test-step5", .rest = true, .run_gib = 3, .weight = 10 },
+        },
     },
     .{
         .name = "kernels",
