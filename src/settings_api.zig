@@ -538,19 +538,13 @@ pub fn render(
             try jw.beginObjectField("kv_offload");
             try jw.fieldOptStr("file", if (srv.kv_offload) |m| @tagName(m) else null);
             if (locks_arg.kv_offload.set) try jw.fieldStr("flag", locks_arg.kv_offload.text()) else try jw.fieldNull("flag");
-            try jw.fieldStr("default", @tagName(kv_offload_types.Mode.auto));
+            try jw.fieldStr("default", @tagName(kv_offload_types.Mode.off));
             try jw.beginArrayField("choices");
             for (settings_schema.kv_offload_mode_choices) |c| try jw.elemStr(c);
             try jw.endArray();
             try jw.fieldStr("source", if (locks_arg.kv_offload.set) "flag" else if (srv.kv_offload != null) "file" else "default");
             try jw.fieldBool("locked", locks_arg.kv_offload.set);
             try jw.fieldStr("applies", if (locks_arg.kv_offload.set) kv_offload_flag_applies else kv_offload_applies);
-            try jw.endObject();
-
-            try jw.beginObjectField("kv_offload_ram_gb");
-            try jw.fieldValue("file", if (srv.kv_offload_ram_tenths) |t| model_settings.tenthsJsonValue(t) else @as(?std.json.Value, null));
-            try writeLockMeta(jw, &locks_arg.kv_offload_ram_gb, srv.kv_offload_ram_tenths != null);
-            try jw.fieldStr("applies", if (locks_arg.kv_offload_ram_gb.set) kv_offload_flag_applies else kv_offload_applies);
             try jw.endObject();
 
             try jw.beginObjectField("kv_offload_dir");
@@ -1356,11 +1350,7 @@ fn serverKeyMoves(locks: *const model_settings.LaunchLocks, was: model_settings.
     }
     if (eql(u8, e.key, "kv_offload")) {
         const now_mode: ?kv_offload_types.Mode = if (e.value) |v| settings_schema.parseKvOffloadMode(v.string) else null;
-        return !locks.kv_offload.set and differs(kv_offload_types.Mode, was.kv_offload, now_mode, .auto);
-    }
-    if (eql(u8, e.key, "kv_offload_ram_gb")) {
-        const now_tenths: ?u32 = if (e.value) |v| settings_schema.parseKvOffloadRamJsonTenths(v) else null;
-        return !locks.kv_offload_ram_gb.set and differs(u32, was.kv_offload_ram_tenths, now_tenths, 0);
+        return !locks.kv_offload.set and differs(kv_offload_types.Mode, was.kv_offload, now_mode, .off);
     }
     if (eql(u8, e.key, "kv_offload_dir")) return !locks.kv_offload_dir.set and !sameText(was.kv_offload_dir, if (e.value) |v| v.string else null);
     if (eql(u8, e.key, "hf_cache")) return !locks.hf_cache.set and differs(bool, was.hf_cache, if (e.value) |v| v.bool else null, false);
@@ -1396,7 +1386,6 @@ fn applyServerEdit(host: anytype, io: std.Io, arena: std.mem.Allocator, locks: *
     if (eql(u8, e.key, "max_concurrent")) return applyMaxConcurrent(locks, e.value);
     if (eql(u8, e.key, "ban_script")) return applyBanScript(locks, e.value);
     if (eql(u8, e.key, "kv_offload")) return applyKvOffloadMode(locks, e.value);
-    if (eql(u8, e.key, "kv_offload_ram_gb")) return applyKvOffloadRam(locks, e.value);
     if (eql(u8, e.key, "kv_offload_dir")) return applyKvOffloadDir(locks, io, e.value);
     if (eql(u8, e.key, "hf_cache")) return host.hfCache(arena);
     return host.modelsDir(arena);
@@ -1498,7 +1487,7 @@ fn savesSsdTier(plan: Plan) bool {
 pub const reachesLoad = settings_schema.reachesLoad;
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_ram_gb", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
     for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
@@ -1518,7 +1507,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_ram_gb", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -2151,11 +2140,6 @@ const kv_offload_flag_applies = "set by --kv-offload* flags until a start withou
 fn applyKvOffloadMode(locks: *const model_settings.LaunchLocks, value: ?std.json.Value) []const u8 {
     server_state.setKvOffloadFile(if (value) |v| settings_schema.parseKvOffloadMode(v.string) else null);
     return if (locks.kv_offload.set) "saved; --kv-offload still sets it until a start without it" else kv_offload_applies;
-}
-
-fn applyKvOffloadRam(locks: *const model_settings.LaunchLocks, value: ?std.json.Value) []const u8 {
-    server_state.setKvOffloadRamFile(if (value) |v| settings_schema.parseKvOffloadRamJsonTenths(v) else null);
-    return if (locks.kv_offload_ram_gb.set) "saved; --kv-offload-ram-gb still sets it until a start without it" else kv_offload_applies;
 }
 
 fn applyKvOffloadDir(locks: *const model_settings.LaunchLocks, io: std.Io, value: ?std.json.Value) []const u8 {
@@ -5356,31 +5340,25 @@ test "settings api: kv_offload keys render defaults and locks, save to server_st
     const a = testing.allocator;
     const saved_locks = model_settings.launch_locks;
     const saved_mode = server_state.kvOffloadFile();
-    const saved_ram = server_state.kvOffloadRamFile();
     const saved_flag = server_state.kv_offload_flag;
-    const saved_ram_flag = server_state.kv_offload_ram_flag_tenths;
     const saved_dir_flag = server_state.kv_offload_dir_flag;
     defer {
         model_settings.launch_locks = saved_locks;
         server_state.setKvOffloadFile(saved_mode);
-        server_state.setKvOffloadRamFile(saved_ram);
         server_state.setKvOffloadDirFile(testing.io, null);
         server_state.kv_offload_flag = saved_flag;
-        server_state.kv_offload_ram_flag_tenths = saved_ram_flag;
         server_state.kv_offload_dir_flag = saved_dir_flag;
     }
     model_settings.launch_locks = .{};
     server_state.kv_offload_flag = null;
-    server_state.kv_offload_ram_flag_tenths = null;
     server_state.kv_offload_dir_flag = null;
     server_state.setKvOffloadFile(null);
-    server_state.setKvOffloadRamFile(null);
     server_state.setKvOffloadDirFile(testing.io, null);
 
     const view: ServerView = .{ .default_models_dir = "/h/.sushi/models", .boot_roots = &.{}, .ask_bytes = 20 << 30 };
     var locks: model_settings.LaunchLocks = .{};
     {
-        var file = try model_settings.parse(a, "{\"server\": {\"kv_offload\": \"on\", \"kv_offload_ram_gb\": 12.5, \"kv_offload_dir\": \"/var/kv\"}}");
+        var file = try model_settings.parse(a, "{\"server\": {\"kv_offload\": \"on\", \"kv_offload_dir\": \"/var/kv\"}}");
         defer file.deinit();
         const body = try render(a, "/h/s.json", &file, &.{}, &locks, view);
         defer a.free(body);
@@ -5389,17 +5367,16 @@ test "settings api: kv_offload keys render defaults and locks, save to server_st
         const srv = parsed.value.object.get("server").?.object;
         const mode = srv.get("kv_offload").?.object;
         try testing.expectEqualStrings("on", mode.get("file").?.string);
-        try testing.expectEqualStrings("auto", mode.get("default").?.string);
+        try testing.expectEqualStrings("off", mode.get("default").?.string);
         try testing.expectEqualStrings("file", mode.get("source").?.string);
         try testing.expect(!mode.get("locked").?.bool);
         try testing.expect(mode.get("flag").? == .null);
         const choices = mode.get("choices").?.array.items;
-        try testing.expectEqual(@as(usize, 3), choices.len);
-        try testing.expectEqualStrings("auto", choices[0].string);
-        try testing.expectEqualStrings("off", choices[1].string);
-        try testing.expectEqualStrings("on", choices[2].string);
+        try testing.expectEqual(@as(usize, 2), choices.len);
+        try testing.expectEqualStrings("off", choices[0].string);
+        try testing.expectEqualStrings("on", choices[1].string);
         try testing.expectEqualStrings("/var/kv", srv.get("kv_offload_dir").?.object.get("file").?.string);
-        try testing.expect(srv.get("kv_offload_ram_gb").?.object.get("file").? != .null);
+        try testing.expect(srv.get("kv_offload_ram_gb") == null);
     }
     locks.kv_offload.pin("off", .{});
     {
@@ -5423,8 +5400,8 @@ test "settings api: kv_offload keys render defaults and locks, save to server_st
     try testing.expect(parseRequest(ar, "{\"server\":{\"kv_offload\":null}}").ok.server_edits[0].value == null);
     try expectRejected("{\"server\":{\"kv_offload\":\"maybe\"}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"kv_offload\":true}}", 400, "invalid_setting");
-    try expectRejected("{\"server\":{\"kv_offload_ram_gb\":1.25}}", 400, "invalid_setting");
-    try expectRejected("{\"server\":{\"kv_offload_ram_gb\":-1}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"kv_offload\":\"auto\"}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"kv_offload_ram_gb\":8}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"kv_offload_dir\":\"relative\"}}", 400, "invalid_setting");
 
     var tmp = testing.tmpDir(.{});
@@ -5435,24 +5412,21 @@ test "settings api: kv_offload keys render defaults and locks, save to server_st
 
     model_settings.launch_locks = .{};
     var host: TestHost = .{ .io = testing.io, .path = path };
-    const out1 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"kv_offload\":\"on\",\"kv_offload_ram_gb\":8,\"kv_offload_dir\":\"/var/kv\"}}").ok, "", null);
+    const out1 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"kv_offload\":\"on\",\"kv_offload_dir\":\"/var/kv\"}}").ok, "", null);
     try testing.expect(out1 == .saved);
     try testing.expectEqual(@as(?kv_offload_types.Mode, .on), server_state.kvOffloadFile());
-    try testing.expectEqual(@as(?u32, 80), server_state.kvOffloadRamFile());
     var dir_out: [std.fs.max_path_bytes]u8 = undefined;
     try testing.expectEqualStrings("/var/kv", server_state.activeKvOffloadDir(testing.io, &dir_out).?);
     const active = server_state.activeKvOffloadConfig(testing.io, &dir_out);
     try testing.expectEqual(kv_offload_types.Mode.on, active.mode);
-    try testing.expectEqual(@as(f32, 8.0), active.ram_gb);
     try testing.expectEqualSlices(TestHost.Event, &.{ .write, .forget_all }, host.events[0..host.n_events]);
 
     host = .{ .io = testing.io, .path = path };
-    const out2 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"kv_offload\":null,\"kv_offload_ram_gb\":null,\"kv_offload_dir\":null}}").ok, "", null);
+    const out2 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"kv_offload\":null,\"kv_offload_dir\":null}}").ok, "", null);
     try testing.expect(out2 == .saved);
     try testing.expectEqual(@as(?kv_offload_types.Mode, null), server_state.kvOffloadFile());
-    try testing.expectEqual(@as(?u32, null), server_state.kvOffloadRamFile());
     try testing.expectEqual(@as(?[]const u8, null), server_state.activeKvOffloadDir(testing.io, &dir_out));
-    try testing.expectEqual(kv_offload_types.Mode.auto, server_state.activeKvOffloadMode().value);
+    try testing.expectEqual(kv_offload_types.Mode.off, server_state.activeKvOffloadMode().value);
 
     // A launch flag keeps outranking the saved value, and saving under it does not force a reload.
     model_settings.launch_locks.kv_offload.pin("off", .{});

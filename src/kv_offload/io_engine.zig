@@ -27,6 +27,8 @@ pub const default_workers: usize = 16;
 pub const bg_max_workers: usize = 4;
 pub const max_coalesce_iovecs: usize = 16;
 pub const max_coalesce_bytes: usize = 256 * 1024;
+/// Maximum single-page gap bridged with a thread-local discard iovec inside one `preadv` syscall.
+pub const max_gap_bridge_bytes: usize = 16 * 1024;
 
 pub const ReadReq = struct {
     fd: c_int,
@@ -78,6 +80,96 @@ fn lessThan(_: void, a: ReadReq, b: ReadReq) bool {
     return a.offset < b.offset;
 }
 
+/// Largest batch the allocation-free radix path handles (stack scratch); bigger batches fall back to pdq.
+const radix_max: usize = 256;
+/// Below this the O(n^2) insertion sort beats the radix passes' fixed histogram cost.
+const insertion_max: usize = 24;
+const offset_bits: u6 = 45; // offsets >= 32 TiB fall back to the comparison sort
+const max_fds: usize = 8;
+
+/// Sorts `reqs` by `(fd, offset)`, stable, without allocating. Tiny batches use insertion sort (the typical
+/// already-ascending P0 miss list is O(n)); up to `radix_max` an LSD radix sort over packed `rank|offset|index`
+/// u64 keys (O(n) in the key bytes that actually vary, skipping constant digits); anything else falls back to pdq.
+pub fn sortReqs(reqs: []ReadReq) void {
+    const n = reqs.len;
+    if (n < 2) return;
+    if (n <= insertion_max) {
+        var i: usize = 1;
+        while (i < n) : (i += 1) {
+            const x = reqs[i];
+            var j = i;
+            while (j > 0 and lessThan({}, x, reqs[j - 1])) : (j -= 1) reqs[j] = reqs[j - 1];
+            reqs[j] = x;
+        }
+        return;
+    }
+    if (n > radix_max or !radixSortReqs(reqs)) std.mem.sort(ReadReq, reqs, {}, lessThan);
+}
+
+/// Returns false (leaving `reqs` untouched) when the batch does not fit the packed key layout.
+fn radixSortReqs(reqs: []ReadReq) bool {
+    const n = reqs.len;
+    // Distinct fds, sorted: their rank is the key's top bits (`rank < max_fds`).
+    var fds: [max_fds]c_int = undefined;
+    var nf: usize = 0;
+    for (reqs) |r| {
+        if (r.offset >> offset_bits != 0) return false;
+        var seen = false;
+        for (fds[0..nf]) |f| {
+            if (f == r.fd) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        if (nf == max_fds) return false;
+        var k = nf;
+        while (k > 0 and fds[k - 1] > r.fd) : (k -= 1) fds[k] = fds[k - 1];
+        fds[k] = r.fd;
+        nf += 1;
+    }
+    // key = rank << 53 | offset << 8 | index; the index byte is only a payload (LSD is stable), so passes start at byte 1.
+    var a: [radix_max]u64 = undefined;
+    var b: [radix_max]u64 = undefined;
+    var any_bits: u64 = 0;
+    var all_and: u64 = ~@as(u64, 0);
+    for (reqs, 0..) |r, i| {
+        var rank: u64 = 0;
+        while (fds[rank] != r.fd) rank += 1;
+        const key = (rank << 53) | (r.offset << 8) | @as(u64, i);
+        a[i] = key;
+        any_bits |= key;
+        all_and &= key;
+    }
+    // Bytes where every key agrees need no pass.
+    const varying = any_bits ^ all_and;
+    var src: []u64 = a[0..n];
+    var dst: []u64 = b[0..n];
+    var byte: u6 = 1;
+    while (byte < 8) : (byte += 1) {
+        if ((varying >> (byte * 8)) & 0xFF == 0) continue;
+        var count: [256]u32 = @splat(0);
+        const shift = byte * 8;
+        for (src) |k| count[@as(u8, @truncate(k >> shift))] += 1;
+        var sum: u32 = 0;
+        for (&count) |*c| {
+            const t = c.*;
+            c.* = sum;
+            sum += t;
+        }
+        for (src) |k| {
+            const d = @as(u8, @truncate(k >> shift));
+            dst[count[d]] = k;
+            count[d] += 1;
+        }
+        std.mem.swap([]u64, &src, &dst);
+    }
+    var scratch: [radix_max]ReadReq = undefined;
+    @memcpy(scratch[0..n], reqs);
+    for (src, 0..) |k, i| reqs[i] = scratch[@as(u8, @truncate(k))];
+    return true;
+}
+
 const BatchCtx = struct {
     engine: *IoEngine,
     reqs: []ReadReq,
@@ -126,6 +218,8 @@ pub const IoEngine = struct {
     batches: std.atomic.Value(u64) = .init(0),
     /// Actual `pread`/`preadv` syscalls issued after contiguous-run coalescing (tests assert coalescing).
     coalesced_syscalls: std.atomic.Value(u64) = .init(0),
+    /// 1-page gaps bridged inside `preadv` via a thread-local discard iovec (tests assert gap bridging).
+    gap_bridges: std.atomic.Value(u64) = .init(0),
     /// Total worker entries into batches (tests assert exact-count wakeups).
     workers_entered: std.atomic.Value(u64) = .init(0),
     flush_runs: std.atomic.Value(u64) = .init(0),
@@ -220,7 +314,7 @@ pub const IoEngine = struct {
             .p0 => self.gov.exitP0(),
             .bg => self.gov.releaseBgRead(),
         };
-        std.mem.sort(ReadReq, reqs, {}, lessThan);
+        sortReqs(reqs);
         const parts = @min(reqs.len, self.w_max);
         var ctx: BatchCtx = .{ .engine = self, .reqs = reqs, .parts = parts };
         _ = self.batches.fetchAdd(1, .monotonic);
@@ -233,20 +327,37 @@ pub const IoEngine = struct {
         const lo = part * n / ctx.parts;
         const hi = (part + 1) * n / ctx.parts;
         const slice = ctx.reqs[lo..hi];
+        const allow_bridge = !(if (comptime builtin.is_test) ctx.engine.test_hook != null else false);
         var ok = true;
         var i: usize = 0;
         while (i < slice.len) {
             const fd = slice[i].fd;
-            var expected_off = slice[i].offset + slice[i].dst.len;
-            var run_bytes = slice[i].dst.len;
+            const page_len = slice[i].dst.len;
+            var expected_off = slice[i].offset + page_len;
+            var run_bytes = page_len;
+            var iov_slots: usize = 1;
+            var bridges: u64 = 0;
             var j = i + 1;
-            while (j < slice.len and (j - i) < max_coalesce_iovecs) : (j += 1) {
+            while (j < slice.len) : (j += 1) {
                 const r = slice[j];
-                if (r.fd != fd or r.offset != expected_off) break;
-                if (run_bytes + r.dst.len > max_coalesce_bytes) break;
-                expected_off += r.dst.len;
-                run_bytes += r.dst.len;
+                if (r.fd != fd) break;
+                if (r.offset == expected_off) {
+                    if (iov_slots + 1 > max_coalesce_iovecs or run_bytes + r.dst.len > max_coalesce_bytes) break;
+                    iov_slots += 1;
+                    run_bytes += r.dst.len;
+                    expected_off += r.dst.len;
+                } else if (allow_bridge and page_len > 0 and page_len <= max_gap_bridge_bytes and r.offset == expected_off + page_len) {
+                    // Exact 1-page gap (<= 16 KiB): bridge into the same `preadv` with a discard iovec slot.
+                    if (iov_slots + 2 > max_coalesce_iovecs or run_bytes + page_len + r.dst.len > max_coalesce_bytes) break;
+                    iov_slots += 2;
+                    run_bytes += page_len + r.dst.len;
+                    expected_off = r.offset + r.dst.len;
+                    bridges += 1;
+                } else {
+                    break;
+                }
             }
+            if (bridges > 0) _ = ctx.engine.gap_bridges.fetchAdd(bridges, .monotonic);
             if (!ctx.engine.readRun(slice[i..j])) ok = false;
             i = j;
         }
@@ -366,26 +477,44 @@ pub const IoEngine = struct {
         return preadvAll(run[0].fd, run);
     }
 
-    /// Coalesced `preadv` over a contiguous `(fd, offset)` run, handling short reads and `EINTR` by advancing
-    /// the remaining iovec slice until every byte lands.
+    /// Coalesced `preadv` over a sorted `(fd, offset)` run (contiguous or with `<= max_gap_bridge_bytes` 1-page gaps
+    /// bridged into a thread-local stack discard slice), handling short reads and `EINTR` until every byte lands.
     fn preadvAll(fd: c_int, run: []const ReadReq) bool {
         if (fd < 0 or run.len == 0 or run.len > max_coalesce_iovecs) return false;
+        var discard_buf: [max_gap_bridge_bytes]u8 = undefined;
+        var bufs: [max_coalesce_iovecs][]u8 = undefined;
+        var n_bufs: usize = 0;
+        var expected_off: u64 = run[0].offset;
+        for (run) |r| {
+            if (r.offset > expected_off) {
+                const gap = r.offset - expected_off;
+                if (gap > max_gap_bridge_bytes or n_bufs >= max_coalesce_iovecs) return false;
+                bufs[n_bufs] = discard_buf[0..@intCast(gap)];
+                n_bufs += 1;
+            } else if (r.offset < expected_off) {
+                return false;
+            }
+            if (n_bufs >= max_coalesce_iovecs) return false;
+            bufs[n_bufs] = r.dst;
+            n_bufs += 1;
+            expected_off = r.offset + r.dst.len;
+        }
         var iov: [max_coalesce_iovecs]std.posix.iovec = undefined;
         var next: usize = 0;
-        var head = run[0].dst;
+        var head = bufs[0];
         var at: u64 = run[0].offset;
-        while (next < run.len) {
+        while (next < n_bufs) {
             while (head.len == 0) {
                 next += 1;
-                if (next >= run.len) return true;
-                head = run[next].dst;
+                if (next >= n_bufs) return true;
+                head = bufs[next];
             }
             iov[0] = .{ .base = head.ptr, .len = head.len };
             var n: usize = 1;
             var total: usize = head.len;
             var j = next + 1;
-            while (j < run.len and n < iov.len) : (j += 1) {
-                const d = run[j].dst;
+            while (j < n_bufs and n < iov.len) : (j += 1) {
+                const d = bufs[j];
                 if (d.len == 0) continue;
                 iov[n] = .{ .base = d.ptr, .len = d.len };
                 n += 1;
@@ -407,8 +536,8 @@ pub const IoEngine = struct {
                 }
                 got -= head.len;
                 next += 1;
-                if (next >= run.len) break;
-                head = run[next].dst;
+                if (next >= n_bufs) break;
+                head = bufs[next];
             }
         }
         return true;
@@ -584,6 +713,40 @@ fn makePatternFile(tmp: *testing.TmpDir, name: [:0]const u8, pages: usize) !c_in
 
 fn expectPattern(buf: []const u8, p: usize) !void {
     for (buf, 0..) |b, i| try testing.expectEqual(@as(u8, @truncate(i *% 31 +% p *% 7)), b);
+}
+
+test "io engine: sortReqs sorts by (fd, offset) stably across insertion, radix and fallback paths" {
+    var prng = std.Random.DefaultPrng.init(0x5017);
+    const rnd = prng.random();
+    var buf: [10][4096]u8 = undefined;
+    const sizes = [_]usize{ 0, 1, 2, 5, 24, 25, 43, 64, 128, 255, 256, 257, 300 };
+    for (sizes) |n| {
+        for (0..4) |mode| {
+            var reqs: [300]ReadReq = undefined;
+            for (reqs[0..n], 0..) |*r, i| {
+                const fd: c_int = switch (mode) {
+                    0 => 7, // single fd
+                    1 => @intCast(3 + rnd.uintLessThan(u32, 3)), // a few fds
+                    2 => @intCast(rnd.uintLessThan(u32, 12)), // > 8 distinct fds -> pdq fallback
+                    else => 5,
+                };
+                const off: u64 = if (mode == 3 and i % 17 == 0) (@as(u64, 1) << 46) + rnd.uintLessThan(u64, 100) * 4096 else 4096 + rnd.uintLessThan(u64, 40) * 16384;
+                r.* = .{ .fd = fd, .offset = off, .dst = &buf[i % buf.len], .tag = @intCast(i) };
+            }
+            sortReqs(reqs[0..n]);
+            var seen: [300]bool = @splat(false);
+            for (reqs[0..n], 0..) |r, i| {
+                try testing.expect(!seen[r.tag]);
+                seen[r.tag] = true;
+                if (i == 0) continue;
+                const p = reqs[i - 1];
+                try testing.expect(p.fd < r.fd or (p.fd == r.fd and p.offset <= r.offset));
+                // Stability only holds on the insertion/radix paths (pdq is unstable): check it when no fallback ran.
+                const stable_path = n <= insertion_max or (n <= radix_max and mode != 2 and mode != 3);
+                if (stable_path and p.fd == r.fd and p.offset == r.offset) try testing.expect(p.tag < r.tag);
+            }
+        }
+    }
 }
 
 test "io engine: shuffled batch of reads lands every page intact, spawning only needed workers" {
@@ -869,4 +1032,44 @@ test "io engine: runBgParts executes parallel QD=4 parts independently of P0 par
     eng.part_mu.unlock(ioNow());
     for (&ctx.seen) |*s| try testing.expectEqual(@as(u32, 1), s.load(.acquire));
     try testing.expectEqual(@as(usize, bg_max_workers - 1), eng.n_bg_workers);
+}
+
+test "io engine: preadv bridges 1-page gaps via stack discard iovec with fewer syscalls and exact bytes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const page_len: usize = 16384;
+    const total_pages: usize = 12;
+    const file = try tmp.dir.createFile(ioNow(), "gap_bridge.kvp", .{ .read = true, .truncate = true });
+    defer file.close(ioNow());
+    var write_buf: [page_len]u8 = undefined;
+    for (0..total_pages) |p| {
+        @memset(&write_buf, @intCast(0x40 + p));
+        write_buf[0] = @intCast(p);
+        write_buf[page_len - 1] = @intCast(0xE0 - p);
+        try file.writePositionalAll(ioNow(), &write_buf, p * page_len);
+    }
+    const fd: c_int = file.handle;
+    var gov: governor_mod.Governor = .{};
+    const eng = try IoEngine.create(testing.allocator, .{ .w_max = 1, .gov = &gov });
+    defer eng.destroy();
+    const bufs = try testing.allocator.alloc([page_len]u8, 6);
+    defer testing.allocator.free(bufs);
+    // Pages {0, 1, [gap 2], 3, 4, [gap 5], 6} + 2-page gap {7, 8} + {9}:
+    // First 5 pages bridge two 1-page gaps into ONE preadv (7 iovecs, 112 KiB); page 9 is a 2nd syscall.
+    const idxs = [_]usize{ 6, 1, 9, 3, 0, 4 };
+    var reqs: [6]ReadReq = undefined;
+    for (idxs, 0..) |pg, i| {
+        @memset(&bufs[i], 0xAA);
+        reqs[i] = .{ .fd = fd, .offset = pg * page_len, .dst = &bufs[i], .tag = @intCast(pg) };
+    }
+    try testing.expectEqual(BatchResult.ok, eng.preadBatch(&reqs, .p0));
+    try testing.expectEqual(@as(u64, 2), eng.coalesced_syscalls.load(.monotonic));
+    try testing.expectEqual(@as(u64, 2), eng.gap_bridges.load(.monotonic));
+    try testing.expectEqual(@as(u64, 6), eng.reads.load(.monotonic));
+    for (reqs) |r| {
+        const pg: u8 = @intCast(r.tag);
+        try testing.expectEqual(pg, r.dst[0]);
+        try testing.expectEqual(@as(u8, 0x40 + pg), r.dst[123]);
+        try testing.expectEqual(@as(u8, 0xE0 - pg), r.dst[page_len - 1]);
+    }
 }

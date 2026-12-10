@@ -17,6 +17,8 @@ const spec_types = @import("../spec_types.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const bills_policy = @import("../billing/policy.zig");
+const arch_kv_offload = @import("../arch/kv_offload.zig");
+const status = @import("../status.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
 const bills_mlx = @import("../billing/legacy_mlx.zig");
 const bills_machine = @import("../billing/machine.zig");
@@ -66,6 +68,14 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     config.overrides.loop_cd_ref = o.loop_cd_ref;
     config.overrides.loop_exit_cos = o.loop_exit_cos;
     settings_resolve.resolveConcurrency(config);
+    // D97 plans the KV-offload slab pool here, once `max_concurrent` is known and before any ledger term is priced.
+    arch_kv_offload.planOnConfig(
+        config,
+        .{ .mode = server_state.activeKvOffloadMode().value },
+        @intCast(bills_policy.defaultKvBits(config)),
+        status.getTotalMemBytes(),
+        server_state.kvOffloadRamOverrideBytes(),
+    );
     settings_resolve.resolvePrefixCache(config);
     settings_resolve.resolveLoop(config, arch_flags.supportsLoop(config));
     if (!arch_flags.supportsLoopExit(config)) {

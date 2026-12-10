@@ -354,22 +354,11 @@ pub fn parsePrefixCacheMemJsonTenths(v: std.json.Value) ?u32 {
     return parseTenthsJson(v, 0, 5120);
 }
 
-/// `--kv-offload` / `server.kv_offload` choices (`auto` activates only when context x concurrency exceeds RAM headroom).
-pub const kv_offload_mode_choices = [_][]const u8{ "auto", "off", "on" };
-/// Largest `--kv-offload-ram-gb` / `server.kv_offload_ram_gb`, in tenths of GiB (`0` = auto-size the slab pool).
-pub const kv_offload_ram_max_tenths: u32 = 5120;
+/// `--kv-offload` / `server.kv_offload` choices (default `off`; `on` lets D97 size the slab pool).
+pub const kv_offload_mode_choices = [_][]const u8{ "off", "on" };
 
 pub fn parseKvOffloadMode(s: []const u8) ?kv_offload_types.Mode {
     return std.meta.stringToEnum(kv_offload_types.Mode, s);
-}
-
-/// `--kv-offload-ram-gb <N>`: `0` (auto) or `0.1..512.0` GiB with at most 1 decimal digit, as exact tenths.
-pub fn parseKvOffloadRamCli(s: []const u8) ?u32 {
-    return parseTenthsText(s, 0, kv_offload_ram_max_tenths);
-}
-
-pub fn parseKvOffloadRamJsonTenths(v: std.json.Value) ?u32 {
-    return parseTenthsJson(v, 0, kv_offload_ram_max_tenths);
 }
 
 /// `--kv-offload-dir <path>`: syntactic check only (non-empty, bounded, no control bytes); an unusable
@@ -464,7 +453,6 @@ pub const server_keys = [_]KeySpec{
     .{ .name = "hf_cache", .kind = .bool, .reaches_load = false, .cli_flag = "--hf-cache" },
     .{ .name = "ban_script", .kind = .choice, .choices = &script_ban.Script.choices, .reaches_load = true, .cli_flag = "--ban-script" },
     .{ .name = "kv_offload", .kind = .choice, .choices = &kv_offload_mode_choices, .reaches_load = true, .cli_flag = "--kv-offload" },
-    .{ .name = "kv_offload_ram_gb", .kind = .number, .min = 0, .max = 512, .max_decimals = 1, .reaches_load = true, .cli_flag = "--kv-offload-ram-gb", .field_name = "kv_offload_ram_tenths" },
     .{ .name = "kv_offload_dir", .kind = .choice, .reaches_load = true, .cli_flag = "--kv-offload-dir" },
 };
 

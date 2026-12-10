@@ -27,12 +27,14 @@ pub const SlabId = types.SlabId;
 pub const invalid_slab = types.invalid_slab;
 
 pub const State = enum(u8) { free, pinned_tail, filling, resident, soft_pinned };
-pub const Tier = enum(u8) { none, probation, protected };
+pub const Tier = enum(u8) { none, spec_quarantine, probation, protected };
 
 const nil: u32 = std.math.maxInt(u32);
 const max_hit_count: u8 = 4;
 const scan_trigger: u32 = 8;
 const age_stride: u32 = 2;
+pub const max_layers: usize = 256;
+const fairness_walk_cap: u32 = 512;
 
 pub const Slab = struct {
     key: PageKey = .{ .req_slot = 0, .layer = 0, .req_gen = 0, .page_id = 0 },
@@ -55,9 +57,24 @@ pub const Slab = struct {
     prefetched: bool = false,
     /// Sealed from a tail frame (e.g. prefill write) and not yet read by a demand access.
     sealed: bool = false,
+    /// Loaded solely by an MTP draft token (`spec_quarantine`): evicted ahead of committed probation slabs.
+    speculative: bool = false,
     in_dirty: bool = false,
     in_hash: bool = false,
+    /// Per-`(req_slot, layer)` owner list links: every live (hashed or tail-frame) slab is on exactly one, so
+    /// rollbacks and request teardown walk only that layer's pages instead of every slab in the pool.
+    oprev: u32 = nil,
+    onext: u32 = nil,
+    in_owner: bool = false,
 };
+
+/// Head of one `(req_slot, layer)` owner list and an upper bound (`max page_id + 1`) of its members' page ids:
+/// a truncation at or above the bound returns in O(1) without touching a single slab.
+const OwnerHead = struct {
+    head: u32 = nil,
+    hi: u32 = 0,
+};
+const owner_slots: usize = 1 << 16; // u8 req_slot x u8 layer
 
 pub const Error = error{ PoolExhausted, InvalidGeometry, OutOfMemory };
 
@@ -74,6 +91,8 @@ pub const Acquired = struct {
 pub const Options = struct {
     n_slabs: u32,
     page_bytes: u32 = 16384,
+    /// When `> 1`, caps any single layer's `protected` share at `max(1.25 * prot_cap / offloaded_layers, 64)`.
+    offloaded_layers: u16 = 0,
 };
 
 pub const Counters = struct {
@@ -94,6 +113,7 @@ pub const Census = struct {
     stale: u32 = 0,
     prot_n: u32 = 0,
     prob_n: u32 = 0,
+    spec_n: u32 = 0,
     prot_cap: u32 = 0,
     scan_mode: bool = false,
 };
@@ -107,7 +127,12 @@ pub const Pool = struct {
     slabs: []Slab,
     table: []u32,
     mask: usize,
+    owners: []OwnerHead,
     mu: std.Io.Mutex = .init,
+    /// FIFO quarantine list for MTP speculative-draft pages (evicted from `spec_tail` ahead of committed probation).
+    spec_head: u32 = nil,
+    spec_tail: u32 = nil,
+    spec_n: u32 = 0,
     prob_head: u32 = nil,
     prob_tail: u32 = nil,
     prob_n: u32 = 0,
@@ -118,6 +143,9 @@ pub const Pool = struct {
     prot_tail: u32 = nil,
     prot_n: u32 = 0,
     prot_cap: u32 = 0,
+    offloaded_layers: u16 = 0,
+    layer_prot_cap: u32 = std.math.maxInt(u32),
+    layer_prot_n: [max_layers]u32 = @splat(0),
     free_head: u32 = nil,
     dirty_head: u32 = nil,
     dirty_tail: u32 = nil,
@@ -149,9 +177,25 @@ pub const Pool = struct {
         const bytes = std.math.mul(usize, opts.n_slabs, opts.page_bytes) catch return error.InvalidGeometry;
         const backing = try gpa.alignedAlloc(u8, .fromByteUnits(4096), bytes);
         errdefer gpa.free(backing);
-        const pool = try build(gpa, backing, true, opts.page_bytes);
+        var pool = try build(gpa, backing, true, opts.page_bytes);
+        pool.setOffloadedLayers(opts.offloaded_layers);
         _ = types.slab_bytes.fetchAdd(backing.len, .monotonic);
         return pool;
+    }
+
+    /// Configures the soft per-layer `protected` fairness cap (`max(1.25 * prot_cap / offloaded_layers, 64)`
+    /// when `offloaded_layers > 1`, unlimited otherwise). Call before traffic begins.
+    pub fn setOffloadedLayers(self: *Pool, layers: u16) void {
+        self.lock();
+        defer self.unlock();
+        self.offloaded_layers = layers;
+        if (layers > 1) {
+            const nl: u32 = layers;
+            const base = self.prot_cap / nl;
+            self.layer_prot_cap = @max(base + base / 4, 64);
+        } else {
+            self.layer_prot_cap = std.math.maxInt(u32);
+        }
     }
 
     /// A pool over caller-owned memory (a `MTLStorageModeShared` buffer's contents). The caller keeps ownership
@@ -168,7 +212,10 @@ pub const Pool = struct {
         errdefer gpa.free(slabs);
         const table_len = std.math.ceilPowerOfTwo(usize, @as(usize, n) * 2) catch return error.InvalidGeometry;
         const table = try gpa.alloc(u32, table_len);
+        errdefer gpa.free(table);
         @memset(table, nil);
+        const owners = try gpa.alloc(OwnerHead, owner_slots);
+        @memset(owners, .{});
         const prob_cap: u32 = if (n < 32)
             @max(@as(u32, 1), n - n / 2)
         else
@@ -183,6 +230,7 @@ pub const Pool = struct {
             .slabs = slabs,
             .table = table,
             .mask = table_len - 1,
+            .owners = owners,
             .prob_cap = prob_cap,
             .prot_cap = prot_cap,
         };
@@ -196,6 +244,7 @@ pub const Pool = struct {
     }
 
     pub fn deinit(self: *Pool) void {
+        self.gpa.free(self.owners);
         self.gpa.free(self.table);
         self.gpa.free(self.slabs);
         if (self.owns_backing) {
@@ -275,6 +324,37 @@ pub const Pool = struct {
         self.tableRemoveAt(pos);
     }
 
+    // ---------------------------------------------------------------- owner lists
+
+    fn ownerIdx(key: PageKey) usize {
+        return (@as(usize, key.req_slot) << 8) | key.layer;
+    }
+
+    /// Links `id` (key already set) into its `(req_slot, layer)` owner list.
+    fn ownerLink(self: *Pool, id: u32) void {
+        const s = &self.slabs[id];
+        std.debug.assert(!s.in_owner);
+        const o = &self.owners[ownerIdx(s.key)];
+        s.oprev = nil;
+        s.onext = o.head;
+        if (o.head != nil) self.slabs[o.head].oprev = id;
+        o.head = id;
+        o.hi = @max(o.hi, s.key.page_id +| 1);
+        s.in_owner = true;
+    }
+
+    fn ownerUnlink(self: *Pool, id: u32) void {
+        const s = &self.slabs[id];
+        if (!s.in_owner) return;
+        const o = &self.owners[ownerIdx(s.key)];
+        if (s.oprev != nil) self.slabs[s.oprev].onext = s.onext else o.head = s.onext;
+        if (s.onext != nil) self.slabs[s.onext].oprev = s.oprev;
+        if (o.head == nil) o.hi = 0;
+        s.oprev = nil;
+        s.onext = nil;
+        s.in_owner = false;
+    }
+
     // ---------------------------------------------------------------- lists
 
     const EvictKind = enum(u8) { demand, prefill, prefetch };
@@ -293,6 +373,12 @@ pub const Pool = struct {
         const s = &self.slabs[id];
         switch (s.tier) {
             .none => return,
+            .spec_quarantine => {
+                if (s.prev != nil) self.slabs[s.prev].next = s.next else self.spec_head = s.next;
+                if (s.next != nil) self.slabs[s.next].prev = s.prev else self.spec_tail = s.prev;
+                self.spec_n -= 1;
+                s.speculative = false;
+            },
             .probation => {
                 if (self.prob_cursor == id) self.prob_cursor = s.next;
                 if (s.prev != nil) self.slabs[s.prev].next = s.next else self.prob_head = s.next;
@@ -303,11 +389,24 @@ pub const Pool = struct {
                 if (s.prev != nil) self.slabs[s.prev].next = s.next else self.prot_head = s.next;
                 if (s.next != nil) self.slabs[s.next].prev = s.prev else self.prot_tail = s.prev;
                 self.prot_n -= 1;
+                self.layer_prot_n[s.key.layer] -= 1;
             },
         }
         s.prev = nil;
         s.next = nil;
         s.tier = .none;
+    }
+
+    fn specPushHead(self: *Pool, id: u32) void {
+        const s = &self.slabs[id];
+        std.debug.assert(s.tier == .none);
+        s.prev = nil;
+        s.next = self.spec_head;
+        if (self.spec_head != nil) self.slabs[self.spec_head].prev = id else self.spec_tail = id;
+        self.spec_head = id;
+        s.tier = .spec_quarantine;
+        s.speculative = true;
+        self.spec_n += 1;
     }
 
     fn probPushHead(self: *Pool, id: u32) void {
@@ -341,6 +440,33 @@ pub const Pool = struct {
         self.prot_head = id;
         s.tier = .protected;
         self.prot_n += 1;
+        self.layer_prot_n[s.key.layer] += 1;
+    }
+
+    /// Bounded tail walk finding the oldest `protected` slab belonging to `layer` (falls back to `prot_tail`).
+    fn findLayerProtTail(self: *const Pool, layer: u8) u32 {
+        var cur = self.prot_tail;
+        var steps: u32 = 0;
+        while (cur != nil and steps < fairness_walk_cap) : (steps += 1) {
+            const prev = self.slabs[cur].prev;
+            if (prev != nil) @prefetch(&self.slabs[prev], .{ .rw = .read, .locality = 3, .cache = .data });
+            if (self.slabs[cur].key.layer == layer) return cur;
+            cur = prev;
+        }
+        return self.prot_tail;
+    }
+
+    /// Demotes one `protected` slab `victim_id` into `probation` according to the active SLRU/MRU regime.
+    fn demoteProtVictim(self: *Pool, victim_id: u32) void {
+        self.tierUnlink(victim_id);
+        if (self.useMru()) {
+            const h = @min(self.slabs[victim_id].hit_count, 2);
+            self.slabs[victim_id].hit_count = h;
+            if (h == 0) self.probPushHead(victim_id) else self.probPushTail(victim_id);
+        } else {
+            self.slabs[victim_id].hit_count = 0;
+            self.probPushTail(victim_id);
+        }
     }
 
     /// O(1) incremental clock-hand aging: gently decays `hit_count` across the pool so working-set shifts
@@ -352,7 +478,7 @@ pub const Pool = struct {
         const id = self.age_hand;
         self.age_hand = if (id + 1 < self.n_slabs) id + 1 else 0;
         const s = &self.slabs[id];
-        if (s.tier == .none or s.stale) return;
+        if (s.tier == .none or s.tier == .spec_quarantine or s.stale) return;
         if (s.prefetched and s.pin_count.load(.acquire) == 0) s.prefetched = false;
         if (s.hit_count == 0) return;
         // When `protected` still has empty capacity and we are not in a miss burst, do not needlessly
@@ -387,33 +513,37 @@ pub const Pool = struct {
             return;
         }
         if (self.prot_cap > 0) {
+            const layer = s.key.layer;
+            if (self.layer_prot_n[layer] >= self.layer_prot_cap) {
+                // Soft per-layer fairness cap: keep this layer within 1.25x fair share by demoting
+                // the oldest protected slab of *this same layer* instead of starving peer layers.
+                const victim = self.findLayerProtTail(layer);
+                if (victim != nil) {
+                    self.demoteProtVictim(victim);
+                    self.tierUnlink(id);
+                    self.protPushHead(id);
+                    return;
+                }
+            }
             if (self.prot_n < self.prot_cap) {
                 self.tierUnlink(id);
                 self.protPushHead(id);
                 return;
             }
-            // True SLRU: unconditionally promote a 2nd-touch probation page to `prot_head`,
+            // True SLRU: unconditionally promote a 2nd-touch probation/quarantine page to `prot_head`,
             // demoting the least-recently-used `prot_tail` slab into `probation`.
             if (self.prot_tail != nil) {
-                const tail_id = self.prot_tail;
-                self.tierUnlink(tail_id);
-                if (self.useMru()) {
-                    // Cyclic scan mode (`prob_head` is the MRU victim): keep still-hot demoted pages
-                    // at `prob_tail` (without resurrecting already-aged `hit_count == 0` pages!).
-                    const h = @min(self.slabs[tail_id].hit_count, 2);
-                    self.slabs[tail_id].hit_count = h;
-                    if (h == 0) self.probPushHead(tail_id) else self.probPushTail(tail_id);
-                } else {
-                    // Normal SLRU (`prob_tail` is the LRU victim): demote stale `prot_tail` to
-                    // `prob_tail` (`hit_count = 0`) so it is evicted ahead of freshly-fetched
-                    // `probation` pages waiting for Round 2 promotion.
-                    self.slabs[tail_id].hit_count = 0;
-                    self.probPushTail(tail_id);
-                }
+                self.demoteProtVictim(self.prot_tail);
                 self.tierUnlink(id);
                 self.protPushHead(id);
                 return;
             }
+        }
+        // If `prot_cap == 0` and this was a confirmed speculative slab, move it into normal probation.
+        if (s.tier == .spec_quarantine) {
+            self.tierUnlink(id);
+            self.probPushHead(id);
+            return;
         }
         // Remains in probation with hit_count >= 2 (protected from hit_count == 0 eviction).
         if (self.useMru()) {
@@ -470,6 +600,7 @@ pub const Pool = struct {
     fn freeSlab(self: *Pool, id: u32) void {
         const s = &self.slabs[id];
         self.unhash(id);
+        self.ownerUnlink(id);
         self.tierUnlink(id);
         self.dirtyUnlink(id);
         if (s.stale) {
@@ -484,6 +615,7 @@ pub const Pool = struct {
         s.dirty = false;
         s.hit_count = 0;
         s.prefetched = false;
+        s.speculative = false;
         s.pin_count.store(0, .monotonic);
         s.prev = nil;
         s.next = self.free_head;
@@ -494,17 +626,19 @@ pub const Pool = struct {
     fn evictVictim(self: *Pool, cur: u32, evicted: *?PageKey, kind: EvictKind) u32 {
         const s = &self.slabs[cur];
         const was_sealed = s.sealed;
+        const was_spec = s.speculative;
         if (was_sealed) {
             s.sealed = false;
             self.sealed_n -= 1;
         }
         evicted.* = s.key;
         self.unhash(cur);
+        self.ownerUnlink(cur);
         self.tierUnlink(cur);
         self.counters.evictions += 1;
-        // Only demand decode evictions of live non-sealed pages advance scan/loop detection.
-        // Prefill (`acquireNoPromote` / `allocTail`) and speculative P1 prefetch never latch `scan_mode`.
-        if (kind == .demand and !was_sealed) {
+        // Only demand decode evictions of live committed non-sealed pages advance scan/loop detection.
+        // Prefill (`acquireNoPromote` / `allocTail`), speculative draft quarantine, and P1 prefetch never latch `scan_mode`.
+        if (kind == .demand and !was_sealed and !was_spec) {
             self.consecutive_hits = 0;
             self.consecutive_evicts +|= 1;
             const latch_trig: u32 = if (self.prot_n == 0) scan_trigger else @max(self.prob_cap, scan_trigger);
@@ -515,6 +649,7 @@ pub const Pool = struct {
         s.state = .free;
         s.hit_count = 0;
         s.prefetched = false;
+        s.speculative = false;
         return cur;
     }
 
@@ -549,6 +684,17 @@ pub const Pool = struct {
                 s.hit_count = 0;
                 s.prefetched = false;
                 return cur;
+            }
+        }
+        // Evict MTP speculative-draft quarantine slabs oldest-first (`spec_tail`) ahead of committed
+        // probation slabs so rejected draft tokens never displace committed working-set pages.
+        if (self.spec_n > 0) {
+            var cur = self.spec_tail;
+            while (cur != nil) : (cur = self.slabs[cur].prev) {
+                const s = &self.slabs[cur];
+                if (s.stale or s.state != .resident or s.dirty) continue;
+                if (s.pin_count.load(.acquire) != 0) continue;
+                return self.evictVictim(cur, evicted, kind);
             }
         }
         // Evict unread sealed pages (e.g. prefill residue) oldest-first from `prob_tail` before
@@ -668,8 +814,10 @@ pub const Pool = struct {
         s.hit_count = 0;
         s.prefetched = false;
         s.sealed = false;
+        s.speculative = false;
         s.pin_count.store(1, .monotonic);
         self.tableInsert(id);
+        self.ownerLink(id);
     }
 
     // ---------------------------------------------------------------- page access
@@ -712,6 +860,29 @@ pub const Pool = struct {
         return self.slabs[self.table[pos]].state != .filling;
     }
 
+    /// Batched `isResident` for `pages` of `(req_slot, req_gen, layer)` under ONE mutex hold: `out[i]` is true when
+    /// page `pages[i]` is resident (not filling). The hash-table home slot of the page `prefetch_ahead` entries
+    /// ahead is prefetched while the current one probes, hiding the cache miss of the open-addressed lookup.
+    /// Touches no tier/frequency state and allocates nothing. Returns the resident count.
+    pub fn residentBatch(self: *Pool, req_slot: u8, req_gen: u32, layer: u8, pages: []const u32, out: []bool) u32 {
+        std.debug.assert(out.len >= pages.len);
+        const prefetch_ahead = 8;
+        self.lock();
+        defer self.unlock();
+        var n: u32 = 0;
+        for (pages, 0..) |pg, i| {
+            if (i + prefetch_ahead < pages.len) {
+                const ahead: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = pages[i + prefetch_ahead] };
+                @prefetch(&self.table[self.home(ahead)], .{ .rw = .read, .locality = 3, .cache = .data });
+            }
+            const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = pg };
+            const hit = if (self.tableFind(key)) |pos| self.slabs[self.table[pos]].state != .filling else false;
+            out[i] = hit;
+            if (hit) n += 1;
+        }
+        return n;
+    }
+
     /// Pins the page's slab, claiming one when it is absent. A miss comes back in state `filling` inside
     /// `probation` (`hit_count = 0`): read the page into `slabBytes(slab)`, then `fillDone`.
     pub fn acquire(self: *Pool, key: PageKey) Error!Acquired {
@@ -731,6 +902,27 @@ pub const Pool = struct {
         const id = try self.takeSlab(&evicted, .demand, key.layer);
         self.arm(id, key, .filling);
         self.probPushHead(id);
+        self.counters.misses += 1;
+        return .{ .slab = id, .hit = false, .evicted = evicted };
+    }
+
+    /// MTP speculative-draft acquisition: hits pin the slab without promoting to `protected` or bumping
+    /// `hit_count`; misses land in `spec_quarantine` (`speculative = true`) so rejected draft pages are
+    /// evicted FIRST ahead of committed `probation` slabs.
+    pub fn acquireSpeculative(self: *Pool, key: PageKey) Error!Acquired {
+        self.lock();
+        defer self.unlock();
+        if (self.tableFind(key)) |pos| {
+            const id = self.table[pos];
+            const s = &self.slabs[id];
+            _ = s.pin_count.fetchAdd(1, .acq_rel);
+            self.counters.hits += 1;
+            return .{ .slab = id, .hit = true, .filling = s.state == .filling };
+        }
+        var evicted: ?PageKey = null;
+        const id = try self.takeSlab(&evicted, .demand, key.layer);
+        self.arm(id, key, .filling);
+        self.specPushHead(id);
         self.counters.misses += 1;
         return .{ .slab = id, .hit = false, .evicted = evicted };
     }
@@ -785,10 +977,9 @@ pub const Pool = struct {
                 promoted += 1;
                 continue;
             }
-            if (self.prot_cap > 0 and self.prot_n < self.prot_cap) {
+            if (self.prot_cap > 0 and self.prot_n < self.prot_cap and self.layer_prot_n[layer] < self.layer_prot_cap) {
                 self.tierUnlink(id);
                 self.protPushHead(id);
-                if (self.prot_n < self.prot_cap) self.scan_mode = false;
                 promoted += 1;
             }
         }
@@ -948,8 +1139,10 @@ pub const Pool = struct {
         const s = &self.slabs[id];
         std.debug.assert(s.state == .pinned_tail);
         self.unhash(id);
+        self.ownerUnlink(id);
         s.key = new_key;
         self.tableInsert(id);
+        self.ownerLink(id);
     }
 
     /// The request ended without sealing this tail frame: free it (a window pin still on it defers the free).
@@ -1064,6 +1257,7 @@ pub const Pool = struct {
         }
         s.hit_count = 0;
         s.prefetched = false;
+        self.ownerUnlink(id);
         self.tierUnlink(id);
         self.probPushTail(id);
     }
@@ -1101,13 +1295,28 @@ pub const Pool = struct {
 
     fn invalidateLocked(self: *Pool, req_slot: u8, req_gen: u32, layer_filter: ?u8, first_page: u32, tails: bool) u32 {
         var n: u32 = 0;
-        for (self.slabs, 0..) |*s, i| {
+        if (layer_filter) |lf| {
+            n += self.invalidateOwner(req_slot, lf, req_gen, first_page, tails);
+        } else {
+            for (0..256) |l| n += self.invalidateOwner(req_slot, @intCast(l), req_gen, first_page, tails);
+        }
+        self.counters.invalidated += n;
+        return n;
+    }
+
+    /// Walks ONLY the `(req_slot, layer)` owner list (O(resident pages of that layer), and O(1) when nothing sits
+    /// at or above `first_page`) instead of every slab in the pool.
+    fn invalidateOwner(self: *Pool, req_slot: u8, layer: u8, req_gen: u32, first_page: u32, tails: bool) u32 {
+        const oi = (@as(usize, req_slot) << 8) | layer;
+        if (first_page >= self.owners[oi].hi) return 0;
+        var n: u32 = 0;
+        var cur = self.owners[oi].head;
+        while (cur != nil) {
+            const id = cur;
+            const s = &self.slabs[id];
+            cur = s.onext;
             if (s.state == .free or s.stale) continue;
-            if (s.key.req_slot != req_slot or s.key.req_gen != req_gen or s.key.page_id < first_page) continue;
-            if (layer_filter) |lf| {
-                if (s.key.layer != lf) continue;
-            }
-            const id: u32 = @intCast(i);
+            if (s.key.req_gen != req_gen or s.key.page_id < first_page) continue;
             if (s.state == .pinned_tail) {
                 if (!tails) continue;
                 // The frame's own pin goes; a window pin keeps it stale until the GPU is done.
@@ -1123,6 +1332,7 @@ pub const Pool = struct {
                     self.stale_n += 1;
                     s.hit_count = 0;
                     s.prefetched = false;
+                    self.ownerUnlink(id);
                     self.probPushTail(id);
                 }
             } else {
@@ -1130,7 +1340,6 @@ pub const Pool = struct {
             }
             n += 1;
         }
-        self.counters.invalidated += n;
         return n;
     }
 
@@ -1154,6 +1363,7 @@ pub const Pool = struct {
         }
         c.prot_n = self.prot_n;
         c.prob_n = self.prob_n;
+        c.spec_n = self.spec_n;
         c.prot_cap = self.prot_cap;
         c.scan_mode = self.scan_mode;
         return c;
@@ -1180,31 +1390,58 @@ pub const Pool = struct {
         var free_n: u32 = 0;
         var slab_prob_n: u32 = 0;
         var slab_prot_n: u32 = 0;
+        var slab_spec_n: u32 = 0;
         var slab_stale_n: u32 = 0;
         var slab_sealed_n: u32 = 0;
+        var slab_owner_n: u32 = 0;
+        var slab_layer_prot_n: [max_layers]u32 = @splat(0);
         for (self.slabs) |*s| {
             if (s.in_hash) in_hash_flag += 1;
+            if (s.in_owner) slab_owner_n += 1;
+            if ((s.state != .free and !s.stale) != s.in_owner) return error.OwnerLinkMismatch;
             if (s.state == .free) free_n += 1;
-            if (s.state == .free and (s.in_hash or s.tier != .none or s.in_dirty or s.stale or s.hit_count != 0 or s.prefetched or s.sealed)) return error.FreeSlabLinked;
+            if (s.state == .free and (s.in_hash or s.tier != .none or s.in_dirty or s.stale or s.hit_count != 0 or s.prefetched or s.sealed or s.speculative)) return error.FreeSlabLinked;
             if (s.state == .pinned_tail and s.tier != .none) return error.TailInTier;
             if (s.in_dirty and !s.dirty) return error.DirtyListMismatch;
             if (s.stale) {
                 slab_stale_n += 1;
-                if (s.tier != .probation or s.in_hash or s.in_dirty or s.dirty or s.sealed) return error.StaleSlabInvariant;
+                if (s.tier != .probation or s.in_hash or s.in_dirty or s.dirty or s.sealed or s.speculative) return error.StaleSlabInvariant;
             }
             if (s.sealed) {
                 slab_sealed_n += 1;
                 if (s.tier != .probation) return error.SealedTierInvariant;
             }
+            if (s.speculative != (s.tier == .spec_quarantine)) return error.SpecFlagMismatch;
             switch (s.tier) {
                 .none => {},
+                .spec_quarantine => slab_spec_n += 1,
                 .probation => slab_prob_n += 1,
-                .protected => slab_prot_n += 1,
+                .protected => {
+                    slab_prot_n += 1;
+                    slab_layer_prot_n[s.key.layer] += 1;
+                },
             }
         }
         if (hashed != in_hash_flag) return error.HashCountMismatch;
         if (slab_stale_n != self.stale_n) return error.StaleCountMismatch;
         if (slab_sealed_n != self.sealed_n) return error.SealedCountMismatch;
+        for (0..max_layers) |l| {
+            if (slab_layer_prot_n[l] != self.layer_prot_n[l]) return error.LayerProtCountMismatch;
+        }
+        var walk_owner_n: u32 = 0;
+        for (self.owners, 0..) |o, oi| {
+            var olast: u32 = nil;
+            var ocur = o.head;
+            while (ocur != nil) : (ocur = self.slabs[ocur].onext) {
+                const os = &self.slabs[ocur];
+                if (!os.in_owner or os.oprev != olast) return error.OwnerBackLink;
+                if (ownerIdx(os.key) != oi) return error.OwnerListKey;
+                if (os.key.page_id >= o.hi) return error.OwnerHiBound;
+                olast = ocur;
+                walk_owner_n += 1;
+            }
+        }
+        if (walk_owner_n != slab_owner_n) return error.OwnerCountMismatch;
         var walk: u32 = 0;
         var cur = self.free_head;
         while (cur != nil) : (cur = self.slabs[cur].next) {
@@ -1245,6 +1482,18 @@ pub const Pool = struct {
         }
         if (last != self.prot_tail) return error.ProtTail;
         if (walk_prot_n != self.prot_n or walk_prot_n != slab_prot_n) return error.ProtCountMismatch;
+        var walk_spec_n: u32 = 0;
+        cur = self.spec_head;
+        last = nil;
+        while (cur != nil) : (cur = self.slabs[cur].next) {
+            if (self.slabs[cur].prev != last) return error.SpecBackLink;
+            if (self.slabs[cur].tier != .spec_quarantine or !self.slabs[cur].speculative) return error.SpecTierFlag;
+            if (self.slabs[cur].stale) return error.SpecStale;
+            last = cur;
+            walk_spec_n += 1;
+        }
+        if (last != self.spec_tail) return error.SpecTail;
+        if (walk_spec_n != self.spec_n or walk_spec_n != slab_spec_n) return error.SpecCountMismatch;
     }
 };
 
@@ -1890,6 +2139,75 @@ test "pool: promoteResidentBatch promotes only resident pages up to prot_cap and
     try p.verify();
 }
 
+test "pool: owner lists scope rollbacks to one layer, skip untouched ranges in O(1), and stay consistent" {
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 256, .page_bytes = 4096 });
+    defer p.deinit();
+    for (0..3) |layer| {
+        for (0..40) |pg| {
+            const a = try p.acquire(pk(0, @intCast(layer), 1, @intCast(pg)));
+            p.fillDone(a.slab);
+            p.unpinSlab(a.slab);
+        }
+    }
+    // A second request slot shares layer 1.
+    for (0..10) |pg| {
+        const a = try p.acquire(pk(1, 1, 1, @intCast(pg)));
+        p.fillDone(a.slab);
+        p.unpinSlab(a.slab);
+    }
+    try p.verify();
+    // Pages at or above 20 of layer 1 only: 20 pages dropped, layers 0 and 2 and slot 1 untouched.
+    try testing.expectEqual(@as(u32, 20), p.invalidateFromPageLayer(0, 1, 1, 20));
+    for (0..40) |pg| {
+        try testing.expectEqual(pg < 20, p.isResident(pk(0, 1, 1, @intCast(pg))));
+        try testing.expect(p.isResident(pk(0, 0, 1, @intCast(pg))));
+        try testing.expect(p.isResident(pk(0, 2, 1, @intCast(pg))));
+    }
+    for (0..10) |pg| try testing.expect(p.isResident(pk(1, 1, 1, @intCast(pg))));
+    // Nothing sits at or above the bound: O(1) no-op that touches no slab.
+    try testing.expectEqual(@as(u32, 0), p.invalidateFromPageLayer(0, 1, 1, 20));
+    try testing.expectEqual(@as(u32, 0), p.invalidateFromPageLayer(0, 1, 2, 40));
+    // A different generation matches nothing.
+    try testing.expectEqual(@as(u32, 0), p.invalidateFromPageLayer(0, 9, 0, 0));
+    // Whole-slot invalidation walks the 256 layer lists and spares the other slot.
+    try testing.expectEqual(@as(u32, 20 + 40 + 40), p.invalidateFromPage(0, 1, 0));
+    for (0..10) |pg| try testing.expect(p.isResident(pk(1, 1, 1, @intCast(pg))));
+    try testing.expectEqual(@as(u32, 10), p.invalidateRequest(1, 1));
+    try testing.expectEqual(@as(u32, 256), p.census().free);
+    try p.verify();
+}
+
+test "pool: residentBatch matches isResident without touching tier state" {
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 128, .page_bytes = 4096 });
+    defer p.deinit();
+    for (0..64) |pg| {
+        if (pg % 3 == 0) continue;
+        const a = try p.acquire(pk(2, 4, 7, @intCast(pg)));
+        p.fillDone(a.slab);
+        p.unpinSlab(a.slab);
+    }
+    // A page still being filled is not resident.
+    const f = try p.acquire(pk(2, 4, 7, 100));
+    var pages: [70]u32 = undefined;
+    for (&pages, 0..) |*v, i| v.* = @intCast(if (i >= 64) i + 36 else i);
+    var out: [70]bool = undefined;
+    const before = p.census();
+    const n = p.residentBatch(2, 7, 4, &pages, &out);
+    var want: u32 = 0;
+    for (pages, out) |pg, got| {
+        const expect = pg < 64 and pg % 3 != 0;
+        try testing.expectEqual(expect, got);
+        if (expect) want += 1;
+    }
+    try testing.expectEqual(want, n);
+    const after = p.census();
+    try testing.expectEqual(before.prot_n, after.prot_n);
+    try testing.expectEqual(before.prob_n, after.prob_n);
+    p.fillDone(f.slab);
+    p.unpinSlab(f.slab);
+    try p.verify();
+}
+
 test "pool: true SLRU adapts to 16K prefill -> 7K working set A -> 7K new working set B on N=13107 in <= 3 rounds (>= 98%)" {
     var p = try Pool.init(testing.allocator, .{ .n_slabs = 13107, .page_bytes = 4096 });
     defer p.deinit();
@@ -1931,4 +2249,79 @@ test "pool: true SLRU adapts to 16K prefill -> 7K working set A -> 7K new workin
     }
     try p.verify();
     try testing.expect(r2_hits * 100 / w_b >= 98);
+}
+
+test "pool: MTP spec_quarantine evicts ahead of committed probation and promotes on committed confirmation" {
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 16, .page_bytes = 4096 });
+    defer p.deinit();
+    // Fill 12 committed probation slabs (0..11) and 4 speculative-draft slabs (100..103).
+    for (0..12) |pg| {
+        const a = try p.acquire(pk(0, 0, 1, @intCast(pg)));
+        p.fillDone(a.slab);
+        p.unpinSlab(a.slab);
+    }
+    for (100..104) |pg| {
+        const a = try p.acquireSpeculative(pk(0, 0, 1, @intCast(pg)));
+        try testing.expect(!a.hit);
+        p.fillDone(a.slab);
+        p.unpinSlab(a.slab);
+    }
+    try testing.expectEqual(@as(u32, 4), p.census().spec_n);
+    try testing.expectEqual(@as(u32, 0), p.census().prot_n);
+    // Repeated speculative hits NEVER promote either committed probation or quarantined slabs into protected.
+    for ([_]u32{ 0, 1, 100, 101 }) |pg| {
+        const h = try p.acquireSpeculative(pk(0, 0, 1, pg));
+        try testing.expect(h.hit);
+        p.unpinSlab(h.slab);
+    }
+    try testing.expectEqual(@as(u32, 0), p.census().prot_n);
+    try testing.expectEqual(@as(u32, 4), p.census().spec_n);
+    // Confirm draft page 103 via a committed demand hit: clears speculative and promotes to protected!
+    const confirmed = try p.acquire(pk(0, 0, 1, 103));
+    try testing.expect(confirmed.hit);
+    p.unpinSlab(confirmed.slab);
+    try testing.expectEqual(@as(u32, 3), p.census().spec_n);
+    try testing.expectEqual(@as(u32, 1), p.census().prot_n);
+    // Next 3 misses MUST evict the remaining quarantined draft slabs (100, 101, 102 FIFO) ahead of committed 0..11!
+    for ([_]u32{ 100, 101, 102 }, 0..) |want_evict, i| {
+        const a = try p.acquire(pk(0, 0, 1, @intCast(200 + i)));
+        try testing.expectEqual(want_evict, a.evicted.?.page_id);
+        p.fillDone(a.slab);
+        p.unpinSlab(a.slab);
+    }
+    try testing.expectEqual(@as(u32, 0), p.census().spec_n);
+    // Every committed probation page 0..11 and confirmed page 103 survived untouched.
+    for (0..12) |pg| try testing.expect(p.isResident(pk(0, 0, 1, @intCast(pg))));
+    try testing.expect(p.isResident(pk(0, 0, 1, 103)));
+    try p.verify();
+}
+
+test "pool: per-layer protected fairness cap prevents one hot layer from starving peer layers" {
+    // 1000 slabs, 10 offloaded layers -> prot_cap = 850, layer_prot_cap = max(85 + 21, 64) = 106.
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 1000, .page_bytes = 4096, .offloaded_layers = 10 });
+    defer p.deinit();
+    try testing.expectEqual(@as(u32, 106), p.layer_prot_cap);
+    // Hammer layer 9 with 300 distinct pages (2 touches each) trying to monopolize `protected`.
+    for (0..2) |_| {
+        for (0..300) |pg| {
+            const a = try p.acquire(pk(0, 9, 1, @intCast(pg)));
+            if (!a.hit) p.fillDone(a.slab);
+            p.unpinSlab(a.slab);
+        }
+    }
+    // Layer 9 MUST stay capped at <= 106 protected slabs instead of claiming all 300!
+    try testing.expect(p.layer_prot_n[9] <= p.layer_prot_cap);
+    // Now layers 0..8 each heat 80 pages (720 total): all 9 peer layers fit cleanly alongside layer 9.
+    for (0..2) |_| {
+        for (0..9) |l| {
+            for (0..80) |pg| {
+                const a = try p.acquire(pk(0, @intCast(l), 1, @intCast(pg)));
+                if (!a.hit) p.fillDone(a.slab);
+                p.unpinSlab(a.slab);
+            }
+        }
+    }
+    for (0..9) |l| try testing.expectEqual(@as(u32, 80), p.layer_prot_n[l]);
+    try testing.expect(p.layer_prot_n[9] <= p.layer_prot_cap);
+    try p.verify();
 }

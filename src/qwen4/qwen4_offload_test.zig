@@ -1555,3 +1555,133 @@ test "qwen4 offload: hydrateBenchLayer bulk-hydrates SSD KV and GPU decode gathe
     try testing.expect(st.preads > 0);
     _ = try rt.endRequest(0, null);
 }
+
+test "qwen4 offload: SIMD blockToPageSubVec8 matches exact scalar division across all quant bps and sentinels" {
+    const inputs: [8]i32 = .{ 0, 1, 2, 7, 199_999, 1_000_000, -1, qwen4_offload.invalid_block };
+    const max_valid: u32 = 1_000_001;
+    for ([_]u32{ 2, 3, 4, 6, 7, 5 }) |bps| {
+        const res = qwen4_offload.Runtime.blockToPageSubVec8(inputs, max_valid, bps);
+        for (0..8) |k| {
+            const raw = inputs[k];
+            const expect_valid = raw >= 0 and raw != qwen4_offload.invalid_block and @as(u32, @intCast(raw)) < max_valid;
+            try testing.expectEqual(expect_valid, res.valid[k]);
+            if (expect_valid) {
+                const u: u32 = @intCast(raw);
+                try testing.expectEqual(u / bps, res.pages[k]);
+                try testing.expectEqual(@as(u8, @intCast(u % bps)), res.subs[k]);
+            }
+        }
+    }
+}
+
+test "qwen4 offload: MTP verify routes draft-only misses to spec_quarantine and consumeColdRoundFlag guards round_cost" {
+    try api.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const hkv: c_int = 2;
+    const hd: c_int = 256;
+    const ratio: c_int = 4;
+    const kv_cfg = KVQuantConfig.affine(8);
+    const layout = try SlabLayout.init(@intCast(hkv), @intCast(hd), 8, @intCast(ratio));
+
+    const rt = try qwen4_offload.Runtime.create(testing.allocator, .{
+        .hkv = @intCast(hkv),
+        .head_dim = @intCast(hd),
+        .ratio = @intCast(ratio),
+        .trunk_kv = kv_cfg,
+        .mtp_kv = .dense,
+        .offloaded_layers = 2,
+        .mtp_layer_ord = 1,
+        .geometry = .{
+            .page_bytes = layout.page_bytes,
+            .page_tokens = @intCast(layout.page_tokens),
+            .offloaded_layers = 2,
+            .pinned_tail_slabs_per_layer = 2,
+            .max_unique_pages_per_window = 16,
+            .max_pinned_windows = 1,
+        },
+        .n_slabs = 32,
+        .max_slots = 1,
+        .dir = dir,
+        .lru_headroom_slabs = 4,
+        .keep_unsealed_tails = 1,
+        .entries_per_window = 256,
+        .max_tail_rows_per_window = 16,
+    });
+    defer rt.destroy();
+
+    // 1. Unit-test `consumeColdRoundFlag` outlier guard & consecutive-skip cap.
+    try testing.expect(!rt.consumeColdRoundFlag());
+    for (0..4) |_| {
+        rt.cold_round_early.store(true, .release);
+        rt.cold_round_misses.store(200, .release);
+        try testing.expect(rt.consumeColdRoundFlag());
+    }
+    // 5th consecutive cold round is allowed through (cap = 4) so `mtp_group_cost` is never starved.
+    rt.cold_round_early.store(true, .release);
+    rt.cold_round_misses.store(200, .release);
+    try testing.expect(!rt.consumeColdRoundFlag());
+    // Steady-state rounds near EMA are recorded normally (`false`).
+    rt.cold_round_misses.store(180, .release);
+    try testing.expect(!rt.consumeColdRoundFlag());
+    // Sudden mid-stream spike (`> 2*ema + 128`) is skipped (`true`), then resumes cleanly.
+    rt.cold_round_misses.store(1000, .release);
+    try testing.expect(rt.consumeColdRoundFlag());
+    rt.cold_round_misses.store(150, .release);
+    try testing.expect(!rt.consumeColdRoundFlag());
+
+    // 2. Multi-row trunk MTP verify (`rows = 3`): Row 0 committed, Rows 1..2 draft-only -> `spec_quarantine`.
+    try rt.beginRequest(0, 1, null);
+    try testing.expectEqual(@as(u32, 0), rt.cold_round_ema);
+    try testing.expectEqual(@as(u8, 0), rt.cold_round_consec_skips);
+
+    var prng = std.Random.DefaultPrng.init(0x5BEC_0001);
+    const rnd = prng.random();
+    const seed_len: usize = 60; // 5 kv8 pages
+    const target_len: usize = 600; // 50 kv8 pages (exceeds 32-slab pool -> evicted on SSD)
+    const k_seed = try makeBf16Tensor(rnd, &.{ 1, hkv, @intCast(seed_len), hd });
+    defer _ = mlx.mlx_array_free(k_seed);
+    const v_seed = try makeBf16Tensor(rnd, &.{ 1, hkv, @intCast(seed_len), hd });
+    defer _ = mlx.mlx_array_free(v_seed);
+    try appendTokensToOffload(rt, 0, 0, k_seed, v_seed, seed_len, 60);
+    _ = try rt.hydrateBenchLayer(0, 0, target_len, s);
+
+    // Row 0 attends block 0 (page 0); draft rows 1 and 2 attend distinct cold pages (pages 10, 20, 30).
+    var blks: [3 * 2]i32 = .{
+        0, 1, // Row 0 (committed): page 0
+        30, 31, // Row 1 (draft): page 10
+        60, 90, // Row 2 (draft): pages 20, 30
+    };
+    const blk_arr = try mlx.newData(&blks, &.{ 1, 3, 2 }, .int32);
+    defer _ = mlx.mlx_array_free(blk_arr);
+    {
+        var rw = try rt.scheduleResolve(&.{.{
+            .req_slot = 0,
+            .layer_ord = 0,
+            .kind = .rows,
+            .rows = 3,
+            .cols = 2,
+            .logical_kL = @intCast(target_len),
+            .blocks_arr = blk_arr,
+            .is_prefill = false,
+        }});
+        defer rw.deinit();
+        try rt.waitReady(rw.seq);
+    }
+    try rt.flushEpoch(s);
+    try rt.manager.pool.verify();
+    const c = rt.manager.pool.census();
+    try testing.expect(c.spec_n >= 3);
+    try testing.expectEqual(@as(u64, 0), rt.stats().worker_errors);
+    _ = try rt.endRequest(0, null);
+}

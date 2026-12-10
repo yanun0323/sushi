@@ -55,6 +55,8 @@ pub const Options = struct {
     alloc_wait_ms: u32 = 2000,
     /// How long a fetch waits for another fetch's read into a shared slab to land.
     fill_wait_ms: u32 = 5000,
+    /// Optional explicit layer count for soft per-layer `protected` fairness cap (`0`: uses `geometry.offloaded_layers`).
+    offloaded_layers: u16 = 0,
 };
 
 pub const Error = error{
@@ -86,7 +88,7 @@ const SlotState = struct {
     delta: ?*store.Delta = null,
 };
 
-const flush_batch = 16;
+const flush_batch = 32;
 
 pub const Manager = struct {
     gpa: std.mem.Allocator,
@@ -131,6 +133,7 @@ pub const Manager = struct {
         errdefer gpa.destroy(self);
         var p = if (opts.backing) |b| try pool.Pool.initExternal(gpa, b, opts.geometry.page_bytes) else try pool.Pool.init(gpa, .{ .n_slabs = opts.n_slabs, .page_bytes = opts.geometry.page_bytes });
         errdefer p.deinit();
+        p.setOffloadedLayers(if (opts.offloaded_layers != 0) opts.offloaded_layers else opts.geometry.offloaded_layers);
         var st = try store.Store.open(gpa, dir, .{
             .page_bytes = opts.geometry.page_bytes,
             .layers = opts.geometry.offloaded_layers,
@@ -351,13 +354,20 @@ pub const Manager = struct {
     /// read from the SSD in one offset-sorted batch. With `win`, each pin and id is handed to that window slot (the
     /// observer unpins them when the GPU passes it); otherwise the caller owns the pins (`unpin`).
     pub fn fetch(self: *Manager, req_slot: u8, layer: u8, pages: []const u32, phys_out: []SlabId, win: ?*window.Slot) Error!FetchResult {
-        return self.fetchImpl(req_slot, layer, pages, phys_out, win, true);
+        return self.fetchImpl(req_slot, layer, pages, phys_out, win, true, pages.len);
+    }
+
+    /// MTP verify variant of `fetch`: `pages[0..@min(committed_count, pages.len)]` are committed Row-0 pages
+    /// (normal SLRU acquire/promotion), while `pages[committed_count..]` are draft-only pages routed to
+    /// `spec_quarantine` on miss and non-promoting on hit so rejected drafts never pollute `probation`/`protected`.
+    pub fn fetchSpeculative(self: *Manager, req_slot: u8, layer: u8, pages: []const u32, committed_count: usize, phys_out: []SlabId, win: ?*window.Slot) Error!FetchResult {
+        return self.fetchImpl(req_slot, layer, pages, phys_out, win, true, committed_count);
     }
 
     /// Prefill variant of `fetch`: identical semantics, except hits/misses stay in `probation` (`hit_count = 0`,
     /// `sealed = true`) and never promote cold prefill pages into `protected` ahead of decode.
     pub fn fetchPrefill(self: *Manager, req_slot: u8, layer: u8, pages: []const u32, phys_out: []SlabId, win: ?*window.Slot) Error!FetchResult {
-        return self.fetchImpl(req_slot, layer, pages, phys_out, win, false);
+        return self.fetchImpl(req_slot, layer, pages, phys_out, win, false, 0);
     }
 
     /// Demotes all `protected` slabs back to `probation` (`hit_count = 0`) so a new decode phase starts clean.
@@ -500,10 +510,12 @@ pub const Manager = struct {
             const chunk = pages[i..][0..@min(plan_buf.len, pages.len - i)];
             i += chunk.len;
             var n_plan: usize = 0;
-            // Filter out already-resident pages without touching pool frequency/tier or holding `self.mu`.
-            for (chunk) |page| {
-                const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = gen, .page_id = page };
-                if (self.pool.isResident(key)) {
+            // Filter out already-resident pages in one pool hold (prefetched hash probes), without touching pool
+            // frequency/tier or holding `self.mu`.
+            var resident: [plan_buf.len]bool = undefined;
+            _ = self.pool.residentBatch(req_slot, gen, layer, chunk, resident[0..chunk.len]);
+            for (chunk, resident[0..chunk.len]) |page, is_res| {
+                if (is_res) {
                     total.hits += 1;
                     continue;
                 }
@@ -524,7 +536,15 @@ pub const Manager = struct {
             }
             self.mu.unlock(io_);
             if (n_located == 0) continue;
-            std.mem.sort(BgPlanItem, plan_buf[0..n_located], {}, bgPlanLess);
+            // Insertion sort by (fd, offset): <= 64 items that arrive in ascending page order (hence ascending
+            // file offset) are already sorted, so this is O(n) in the common case and allocation-free.
+            var si: usize = 1;
+            while (si < n_located) : (si += 1) {
+                const x = plan_buf[si];
+                var sj = si;
+                while (sj > 0 and bgPlanLess({}, x, plan_buf[sj - 1])) : (sj -= 1) plan_buf[sj] = plan_buf[sj - 1];
+                plan_buf[sj] = x;
+            }
             // Partition into contiguous runs (up to 4 pages = 64 KiB each) for parallel QD=4 `preadv`.
             var n_runs: usize = 0;
             var j: usize = 0;
@@ -584,7 +604,7 @@ pub const Manager = struct {
         for (misses) |s| self.pool.fillFailed(s);
     }
 
-    fn fetchImpl(self: *Manager, req_slot: u8, layer: u8, pages: []const u32, phys_out: []SlabId, win: ?*window.Slot, promote: bool) Error!FetchResult {
+    fn fetchImpl(self: *Manager, req_slot: u8, layer: u8, pages: []const u32, phys_out: []SlabId, win: ?*window.Slot, promote: bool, committed_count: usize) Error!FetchResult {
         std.debug.assert(phys_out.len >= pages.len);
         if (pages.len > self.reqs.len) return error.TooManyMisses;
         const gen = try self.beginRead(req_slot);
@@ -596,9 +616,14 @@ pub const Manager = struct {
         var n_miss: usize = 0;
         var n_filling_hits: usize = 0;
         var acquired: usize = 0;
-        for (pages) |page| {
+        for (pages, 0..) |page, idx| {
             const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = gen, .page_id = page };
-            const a = (if (promote) self.pool.acquire(key) else self.pool.acquireNoPromote(key)) catch |e| {
+            const a = (if (!promote)
+                self.pool.acquireNoPromote(key)
+            else if (idx < committed_count)
+                self.pool.acquire(key)
+            else
+                self.pool.acquireSpeculative(key)) catch |e| {
                 self.rollback(phys_out[0..acquired], n_miss);
                 return e;
             };
@@ -823,11 +848,12 @@ pub const Manager = struct {
         if (n == 0) return .idle;
         var keys: [flush_batch]PageKey = undefined;
         for (0..n) |i| keys[i] = self.pool.keyOf(ids[i]);
-        // Group by request slot (insertion sort: n <= 16).
+        // Sort by `(req_slot, layer, page_id)` (insertion sort: n <= 32) so each layer's pages land
+        // contiguously on SSD in ascending page order with zero extra write amplification.
         var i: usize = 1;
         while (i < n) : (i += 1) {
             var j = i;
-            while (j > 0 and keys[j - 1].req_slot > keys[j].req_slot) : (j -= 1) {
+            while (j > 0 and dirtyKeyLess(keys[j], keys[j - 1])) : (j -= 1) {
                 std.mem.swap(PageKey, &keys[j - 1], &keys[j]);
                 std.mem.swap(SlabId, &ids[j - 1], &ids[j]);
             }
@@ -848,6 +874,12 @@ pub const Manager = struct {
     }
 
     const RunResult = struct { progressed: bool = false, yielded: bool = false };
+
+    fn dirtyKeyLess(a: PageKey, b: PageKey) bool {
+        if (a.req_slot != b.req_slot) return a.req_slot < b.req_slot;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.page_id < b.page_id;
+    }
 
     fn flushRun(self: *Manager, ids: []const SlabId, keys: []const PageKey) RunResult {
         const io_ = io();
@@ -1739,5 +1771,48 @@ test "manager: truncateLayer drops only the targeted layer while preserving othe
     _ = try m.fetch(0, 1, &.{ 0, 5, 12, 19 }, &phys, null);
     for ([_]u32{ 0, 5, 12, 19 }, phys) |pg, s| try expectSlab(m, s, 1, 1, pg);
     m.unpin(&phys);
+    try m.pool.verify();
+}
+
+test "manager: fetchSpeculative quarantines draft-only pages and flushStep sorts dirty pages contiguously by (layer, page_id)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    var gov: governor_mod.Governor = .{};
+    var o = testOptions(try tmpRoot(&tmp, &rb), &gov, 64);
+    o.flush_watermark_percent = 100; // hold dirty pages until manual flushStep
+    const m = try Manager.create(testing.allocator, o);
+    defer m.destroy();
+    try m.beginRequest(0, 1, null);
+    // Interleave dirty seals across layers 0 and 1 in reverse page order (16 pages total).
+    var p_rev: u32 = 8;
+    while (p_rev > 0) {
+        p_rev -= 1;
+        for ([_]u8{ 1, 0 }) |layer| {
+            const slab = try m.allocTail(0, layer, p_rev);
+            pattern(m.pool.slabBytes(slab), 3, layer, p_rev);
+            m.sealTail(slab);
+        }
+    }
+    // One flushStep pops all 16 dirty slabs and sorts them by (req_slot, layer, page_id).
+    try testing.expectEqual(io_engine.FlushStatus.more, m.flushStep(true));
+    try testing.expectEqual(@as(u32, 0), m.pool.dirtyCount());
+    // Verify each layer's pages 0..7 landed at strictly ascending contiguous file offsets!
+    const d = m.slots[0].delta.?;
+    for ([_]u32{ 0, 1 }) |layer| {
+        const off0 = d.locate(layer, 0).?.offset;
+        for (1..8) |pg| {
+            try testing.expectEqual(off0 + pg * page_bytes, d.locate(layer, @intCast(pg)).?.offset);
+        }
+    }
+    // Evict pages 0..7 of layer 0 so fetchSpeculative must read them from SSD.
+    _ = m.pool.invalidateFromPageLayer(0, 1, 0, 0);
+    var phys: [6]SlabId = undefined;
+    const r = try m.fetchSpeculative(0, 0, &.{ 0, 1, 2, 3, 4, 5 }, 2, &phys, null);
+    try testing.expectEqual(@as(u32, 6), r.misses);
+    for (0..6) |k| try expectSlab(m, phys[k], 3, 0, @intCast(k));
+    m.unpin(&phys);
+    // Pages 2..5 (indices >= committed_count=2) landed in spec_quarantine; pages 0..1 are in committed probation.
+    try testing.expectEqual(@as(u32, 4), m.pool.census().spec_n);
     try m.pool.verify();
 }

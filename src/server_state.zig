@@ -499,17 +499,13 @@ pub fn activeBanScript() setting_source.Setting(script_ban.Script) {
     return model_settings.banScript(ban_script_flag, banScriptFile());
 }
 
-/// `--kv-offload` as given; null = not passed, so `server.kv_offload`, else `auto` decides.
+/// `--kv-offload` as given; null = not passed, so `server.kv_offload`, else `off` decides.
 pub var kv_offload_flag: ?kv_offload_types.Mode = null;
-/// `--kv-offload-ram-gb` as given, in tenths of GiB (`0` = auto); null = not passed.
-pub var kv_offload_ram_flag_tenths: ?u32 = null;
 /// `--kv-offload-dir` as given (borrows argv); null = not passed.
 pub var kv_offload_dir_flag: ?[]const u8 = null;
 
 const no_kv_offload_file: u8 = std.math.maxInt(u8);
-const no_kv_offload_ram_file: u32 = std.math.maxInt(u32);
 var kv_offload_file = std.atomic.Value(u8).init(no_kv_offload_file);
-var kv_offload_ram_file = std.atomic.Value(u32).init(no_kv_offload_ram_file);
 var kv_offload_dir_mu: std.Io.Mutex = .init;
 var kv_offload_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
 var kv_offload_dir_len: usize = 0;
@@ -523,16 +519,6 @@ pub fn kvOffloadFile() ?kv_offload_types.Mode {
     const raw = kv_offload_file.load(.monotonic);
     if (raw == no_kv_offload_file) return null;
     return std.enums.fromInt(kv_offload_types.Mode, raw);
-}
-
-/// The saved `server.kv_offload_ram_gb` in tenths of GiB (`0` = auto); null = the file says nothing.
-pub fn setKvOffloadRamFile(tenths: ?u32) void {
-    kv_offload_ram_file.store(tenths orelse no_kv_offload_ram_file, .monotonic);
-}
-
-pub fn kvOffloadRamFile() ?u32 {
-    const raw = kv_offload_ram_file.load(.monotonic);
-    return if (raw == no_kv_offload_ram_file) null else raw;
 }
 
 /// The saved `server.kv_offload_dir` (absolute path); null clears it. Paths past `max_path_bytes` are dropped.
@@ -559,8 +545,19 @@ pub fn activeKvOffloadMode() setting_source.Setting(kv_offload_types.Mode) {
     return model_settings.kvOffloadMode(kv_offload_flag, kvOffloadFile());
 }
 
+/// Internal benchmark knob, never a user flag: `SUSHI_KV_OFFLOAD_RAM_MB=<n>` pins the offload slab pool to `n` MiB
+/// (still raised to the static admission minimum). 0 = unset: D97 sizes the pool (`kv_offload_types.autoSlabPoolBytes`).
+pub fn kvOffloadRamOverrideBytes() u64 {
+    const raw = std.c.getenv("SUSHI_KV_OFFLOAD_RAM_MB") orelse return 0;
+    const mb = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch return 0;
+    return @as(u64, mb) << 20;
+}
+
+/// `kvOffloadRamOverrideBytes` in tenths of GiB, for callers that still ask in that unit (0 = unset).
 pub fn activeKvOffloadRamTenths() setting_source.Setting(u32) {
-    return model_settings.kvOffloadRamTenths(kv_offload_ram_flag_tenths, kvOffloadRamFile());
+    const bytes = kvOffloadRamOverrideBytes();
+    const tenths: u32 = @intCast(@min(bytes * 10 / (1 << 30), std.math.maxInt(u32)));
+    return .{ .value = tenths, .source = if (bytes != 0) .flag else .default };
 }
 
 /// Effective offload directory (`--kv-offload-dir` > `server.kv_offload_dir`); null = default placement.
@@ -571,7 +568,7 @@ pub fn activeKvOffloadDir(io: std.Io, out_buf: *[std.fs.max_path_bytes]u8) ?[]co
 
 /// The resolved offload `Config` for a load; `dir` borrows from `dir_buf` or argv.
 pub fn activeKvOffloadConfig(io: std.Io, dir_buf: *[std.fs.max_path_bytes]u8) kv_offload_types.Config {
-    return model_settings.kvOffloadConfig(activeKvOffloadMode().value, activeKvOffloadRamTenths().value, activeKvOffloadDir(io, dir_buf));
+    return model_settings.kvOffloadConfig(activeKvOffloadMode().value, activeKvOffloadDir(io, dir_buf));
 }
 
 /// Extra headroom kept unplanned under the enforced wired limit (default `0 GiB` = auto: leave `GPU_FLOOR_SLACK_BYTES`

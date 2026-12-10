@@ -244,7 +244,9 @@ pub const Runtime = struct {
     dedup_remap: []u32,
     dedup_ht_keys: []u32,
     dedup_ht_vals: []u32,
+    dedup_ht_gen: []u32,
     dedup_ht_mask: u32,
+    dedup_epoch: u32 = 0,
 
     /// Per-(req_slot, sparse_layer) logical positions for multi-layer rollback coordination.
     layer_pos: [max_slots_cap][max_sparse_layers]usize = @splat(@splat(0)),
@@ -269,6 +271,7 @@ pub const Runtime = struct {
     seal_mu: std.Io.Mutex = .init,
     deferred_seals: [max_deferred_seals]DeferredSeal = @splat(.{}),
     deferred_seals_n: usize = 0,
+    deferred_seals_count: std.atomic.Value(usize) = .init(0),
 
     /// Diagnostic counters.
     jobs_resolved: std.atomic.Value(u64) = .init(0),
@@ -357,7 +360,9 @@ pub const Runtime = struct {
         errdefer gpa.free(dedup_ht_keys);
         const dedup_ht_vals = try gpa.alloc(u32, ht_cap);
         errdefer gpa.free(dedup_ht_vals);
-        @memset(dedup_ht_keys, std.math.maxInt(u32));
+        const dedup_ht_gen = try gpa.alloc(u32, ht_cap);
+        errdefer gpa.free(dedup_ht_gen);
+        @memset(dedup_ht_gen, 0);
 
         const self = try gpa.create(Runtime);
         errdefer gpa.destroy(self);
@@ -392,6 +397,7 @@ pub const Runtime = struct {
             .dedup_remap = dedup_remap,
             .dedup_ht_keys = dedup_ht_keys,
             .dedup_ht_vals = dedup_ht_vals,
+            .dedup_ht_gen = dedup_ht_gen,
             .dedup_ht_mask = @intCast(ht_cap - 1),
         };
 
@@ -437,6 +443,7 @@ pub const Runtime = struct {
         gpa.free(self.dedup_remap);
         gpa.free(self.dedup_ht_keys);
         gpa.free(self.dedup_ht_vals);
+        gpa.free(self.dedup_ht_gen);
         self.* = undefined;
     }
 
@@ -639,6 +646,7 @@ pub const Runtime = struct {
                 .page_id = page_id,
             };
             self.deferred_seals_n += 1;
+            self.deferred_seals_count.store(self.deferred_seals_n, .release);
             self.seal_mu.unlock(io_);
             return;
         }
@@ -649,6 +657,7 @@ pub const Runtime = struct {
     }
 
     fn drainReadyDeferredSeals(self: *Runtime, observed_seq: u64) void {
+        if (self.deferred_seals_count.load(.acquire) == 0) return;
         const io_ = io();
         var to_seal: [32]SlabId = undefined;
         while (true) {
@@ -665,6 +674,7 @@ pub const Runtime = struct {
                     i += 1;
                 }
             }
+            self.deferred_seals_count.store(self.deferred_seals_n, .release);
             self.seal_mu.unlock(io_);
             if (n == 0) break;
             for (to_seal[0..n]) |id| self.manager.sealTail(id);
@@ -672,6 +682,7 @@ pub const Runtime = struct {
     }
 
     pub fn hasDeferredSeals(self: *Runtime, req_slot: u8) bool {
+        if (self.deferred_seals_count.load(.acquire) == 0) return false;
         const io_ = io();
         self.seal_mu.lockUncancelable(io_);
         defer self.seal_mu.unlock(io_);
@@ -685,6 +696,7 @@ pub const Runtime = struct {
     /// When `drop_from_page` is non-null, any slab with `page_id >= drop_from_page.?` is released
     /// (zero SSD writes) while older slabs are sealed.
     pub fn flushDeferredSealsForSlot(self: *Runtime, req_slot: u8, drop_from_page: ?u32, release_all: bool) void {
+        if (self.deferred_seals_count.load(.acquire) == 0) return;
         const io_ = io();
         var batch: [32]DeferredSeal = undefined;
         while (true) {
@@ -701,6 +713,7 @@ pub const Runtime = struct {
                     i += 1;
                 }
             }
+            self.deferred_seals_count.store(self.deferred_seals_n, .release);
             self.seal_mu.unlock(io_);
             if (n == 0) break;
             for (batch[0..n]) |ds| {
@@ -1009,6 +1022,7 @@ pub const Runtime = struct {
     // ── CPU Listener & Resolver Thread ───────────────────────────────────────────────────────────
 
     fn workerMain(self: *Runtime) void {
+        kv_offload.io_engine.setThreadUserInteractiveQos();
         const io_ = io();
         while (true) {
             self.q_mu.lockUncancelable(io_);
@@ -1096,22 +1110,80 @@ pub const Runtime = struct {
         }
     }
 
+    inline fn nextDedupEpoch(self: *Runtime) u32 {
+        self.dedup_epoch +%= 1;
+        if (self.dedup_epoch == 0) {
+            @memset(self.dedup_ht_gen, 0);
+            self.dedup_epoch = 1;
+        }
+        return self.dedup_epoch;
+    }
+
+    const Vec8I32 = @Vector(8, i32);
+    const Vec8U32 = @Vector(8, u32);
+
     fn resolveOneReq(self: *Runtime, r: QueuedReq, phys_dst: [*]i32, win_slot: ?*kv_offload.window.Slot) !void {
         const tap_src: [*]const i32 = @ptrFromInt(r.tap_ptr);
         const counts_src: [*]const i32 = @ptrFromInt(r.counts_ptr);
         const rows_g: usize = @as(usize, self.g_groups) * @as(usize, r.rows);
         const stride: usize = self.stride_out;
 
-        // 1. Deduplicate all valid logical region IDs across `G * rows` using zero-alloc open-addressed table.
+        // 1. Deduplicate all valid logical region IDs across `G * rows` using O(1) epoch-stamped table + SIMD extract.
+        const epoch = self.nextDedupEpoch();
         var n_unique: u32 = 0;
         const mask = self.dedup_ht_mask;
         const sentinel = std.math.maxInt(u32);
+        const zero_i: Vec8I32 = @splat(0);
+        const low24_u: Vec8U32 = @splat(0x00FF_FFFF);
+        const hi8_u: Vec8U32 = @splat(0xFF00_0000);
+        const sent_v: Vec8U32 = @splat(sentinel);
+        const neg1_v: Vec8I32 = @splat(-1);
 
         for (0..rows_g) |row| {
             const row_off = row * stride;
             const cnt_raw = counts_src[row];
             const cnt: usize = if (cnt_raw <= 0) 0 else @min(@as(usize, @intCast(cnt_raw)), stride);
-            for (0..cnt) |c| {
+            var c: usize = 0;
+            while (c + 8 <= cnt) : (c += 8) {
+                if (c + 24 <= cnt) {
+                    @prefetch(&tap_src[row_off + c + 16], .{ .rw = .read, .locality = 1 });
+                }
+                const entries_v: Vec8I32 = tap_src[row_off + c ..][0..8].*;
+                const valid_v = entries_v >= zero_i;
+                const regs_v: Vec8U32 = @as(Vec8U32, @bitCast(entries_v)) & low24_u;
+                const valid_arr: [8]bool = valid_v;
+                const reg_arr: [8]u32 = regs_v;
+                inline for (0..8) |k| {
+                    if (k + 2 < 8 and valid_arr[k + 2]) {
+                        const pf_slot = (reg_arr[k + 2] *% 0x9E37_79B1) & mask;
+                        @prefetch(&self.dedup_ht_gen[pf_slot], .{ .rw = .read, .locality = 3 });
+                    }
+                    if (!valid_arr[k]) {
+                        self.dedup_remap[row_off + c + k] = sentinel;
+                    } else {
+                        const reg = reg_arr[k];
+                        var slot = (reg *% 0x9E37_79B1) & mask;
+                        while (true) {
+                            if (self.dedup_ht_gen[slot] != epoch) {
+                                if (n_unique >= self.dedup_pages.len) return error.TooManyMisses;
+                                self.dedup_ht_gen[slot] = epoch;
+                                self.dedup_ht_keys[slot] = reg;
+                                self.dedup_ht_vals[slot] = n_unique;
+                                self.dedup_pages[n_unique] = reg;
+                                self.dedup_remap[row_off + c + k] = n_unique;
+                                n_unique += 1;
+                                break;
+                            }
+                            if (self.dedup_ht_keys[slot] == reg) {
+                                self.dedup_remap[row_off + c + k] = self.dedup_ht_vals[slot];
+                                break;
+                            }
+                            slot = (slot + 1) & mask;
+                        }
+                    }
+                }
+            }
+            while (c < cnt) : (c += 1) {
                 const entry = tap_src[row_off + c];
                 const reg = extractLogicalRegion(entry) orelse {
                     self.dedup_remap[row_off + c] = sentinel;
@@ -1119,13 +1191,9 @@ pub const Runtime = struct {
                 };
                 var slot = (reg *% 0x9E37_79B1) & mask;
                 while (true) {
-                    const k = self.dedup_ht_keys[slot];
-                    if (k == reg) {
-                        self.dedup_remap[row_off + c] = self.dedup_ht_vals[slot];
-                        break;
-                    }
-                    if (k == sentinel) {
+                    if (self.dedup_ht_gen[slot] != epoch) {
                         if (n_unique >= self.dedup_pages.len) return error.TooManyMisses;
+                        self.dedup_ht_gen[slot] = epoch;
                         self.dedup_ht_keys[slot] = reg;
                         self.dedup_ht_vals[slot] = n_unique;
                         self.dedup_pages[n_unique] = reg;
@@ -1133,16 +1201,17 @@ pub const Runtime = struct {
                         n_unique += 1;
                         break;
                     }
+                    if (self.dedup_ht_keys[slot] == reg) {
+                        self.dedup_remap[row_off + c] = self.dedup_ht_vals[slot];
+                        break;
+                    }
                     slot = (slot + 1) & mask;
                 }
             }
-            for (cnt..stride) |c| {
-                self.dedup_remap[row_off + c] = sentinel;
+            if (cnt < stride) {
+                @memset(self.dedup_remap[row_off + cnt .. row_off + stride], sentinel);
             }
         }
-
-        // Clear open-addressed dedup table cleanly (avoids broken linear-probe chains).
-        if (n_unique > 0) @memset(self.dedup_ht_keys, sentinel);
 
         // 2. Pin hits + batch P0 pread-W16 misses into `slab_pool`.
         if (n_unique > 0) {
@@ -1155,12 +1224,33 @@ pub const Runtime = struct {
             );
         }
 
-        // 3. Write remapped physical entries preserving `-1` sentinel and `valid_tokens << 24`.
+        // 3. Write remapped physical entries via 8-wide `@Vector` SIMD preserving `-1` sentinel and `valid_tokens << 24`.
         for (0..rows_g) |row| {
             const row_off = row * stride;
             const cnt_raw = counts_src[row];
             const cnt: usize = if (cnt_raw <= 0) 0 else @min(@as(usize, @intCast(cnt_raw)), stride);
-            for (0..cnt) |c| {
+            var c: usize = 0;
+            while (c + 8 <= cnt) : (c += 8) {
+                const idx = row_off + c;
+                if (c + 24 <= cnt) {
+                    @prefetch(&self.dedup_remap[idx + 16], .{ .rw = .read, .locality = 1 });
+                    @prefetch(&phys_dst[idx + 16], .{ .rw = .write, .locality = 0 });
+                }
+                const uids: Vec8U32 = self.dedup_remap[idx..][0..8].*;
+                const orig_i: Vec8I32 = tap_src[idx..][0..8].*;
+                const orig_u: Vec8U32 = @bitCast(orig_i);
+                const is_bad = (uids == sent_v) | (orig_i < zero_i);
+                const uid_arr: [8]u32 = uids;
+                var slab_arr: [8]u32 = undefined;
+                inline for (0..8) |k| {
+                    const u = uid_arr[k];
+                    slab_arr[k] = if (u == sentinel) 0 else self.dedup_phys[u];
+                }
+                const packed_u: Vec8U32 = (@as(Vec8U32, slab_arr) & low24_u) | (orig_u & hi8_u);
+                const packed_i: Vec8I32 = @bitCast(packed_u);
+                phys_dst[idx..][0..8].* = @select(i32, is_bad, neg1_v, packed_i);
+            }
+            while (c < cnt) : (c += 1) {
                 const idx = self.dedup_remap[row_off + c];
                 if (idx == sentinel) {
                     phys_dst[row_off + c] = -1;
@@ -1168,8 +1258,8 @@ pub const Runtime = struct {
                     phys_dst[row_off + c] = repackPhysicalEntry(tap_src[row_off + c], self.dedup_phys[idx]);
                 }
             }
-            for (cnt..stride) |c| {
-                phys_dst[row_off + c] = -1;
+            if (cnt < stride) {
+                @memset(phys_dst[row_off + cnt .. row_off + stride], -1);
             }
         }
 

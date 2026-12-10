@@ -64,6 +64,23 @@ pub fn policyOf(config: *const model.ModelConfig) types.Policy {
     };
 }
 
+/// D97's pre-load KV-offload plan, stamped onto `config` before any ledger term is priced (live: `applyModelSettings`;
+/// offline: `memory_bill.compute` via `BillEnv`): `--kv-offload on` on an arch with offloadable KV sets
+/// `kv_offload_active` and the deterministic `kv_offload_slab_bytes` (`types.autoSlabPoolBytes` at `max_concurrent`,
+/// `avail_room` the RAM the plan may use, `override_bytes` the benchmark-only `SUSHI_KV_OFFLOAD_RAM_MB`); every other
+/// case clears both, so a stale plan never survives a mode change. Pure: reads only its arguments and `config`.
+pub fn planOnConfig(config: *model.ModelConfig, cfg: types.Config, kv_bits: u8, avail_room: u64, override_bytes: u64) void {
+    config.kv_offload_active = false;
+    config.kv_offload_slab_bytes = 0;
+    if (cfg.mode != .on) return;
+    const g = pageGeometry(config, kv_bits);
+    if (g.offloaded_layers == 0) return;
+    const bytes = types.autoSlabPoolBytes(g, @max(config.max_concurrent, 1), avail_room, override_bytes);
+    if (bytes == 0) return;
+    config.kv_offload_slab_bytes = bytes;
+    config.kv_offload_active = true;
+}
+
 test "arch/kv_offload: every enabled arch defaults to unsupported empty geometry unless it declares kv_offload" {
     const testing = std.testing;
     const unknown: model.ModelConfig = .{ .model_type = "unknown_dense_test" };
@@ -78,4 +95,18 @@ test "arch/kv_offload: every enabled arch defaults to unsupported empty geometry
             try testing.expectEqual(types.Policy.host_predictive_exact, policyOf(&cfg));
         }
     }
+}
+
+test "arch/kv_offload: planOnConfig clears stale plans, ignores off, and leaves unsupported archs inactive" {
+    const testing = std.testing;
+    var cfg: model.ModelConfig = .{ .model_type = "unknown_dense_test" };
+    cfg.kv_offload_active = true;
+    cfg.kv_offload_slab_bytes = 123;
+    planOnConfig(&cfg, .{ .mode = .off }, 8, 32 << 30, 0);
+    try testing.expect(!cfg.kv_offload_active);
+    try testing.expectEqual(@as(u64, 0), cfg.kv_offload_slab_bytes);
+    // `on` for an arch with nothing offloadable plans nothing.
+    planOnConfig(&cfg, .{ .mode = .on }, 8, 32 << 30, 0);
+    try testing.expect(!cfg.kv_offload_active);
+    try testing.expectEqual(@as(u64, 0), cfg.kv_offload_slab_bytes);
 }

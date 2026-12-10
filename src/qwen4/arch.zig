@@ -185,22 +185,17 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         if (geom.offloaded_layers > 0) {
             const conc: u32 = @max(xfm.config.max_concurrent, 1);
             const min_slabs = geom.requiredSlabs(conc, 4);
-            const ram_tenths = @import("../server_state.zig").activeKvOffloadRamTenths().value;
-            const cli_pool_bytes: u64 = if (ram_tenths > 0)
-                (@as(u64, ram_tenths) * (1 << 30)) / 10
-            else
-                0;
             const pool_bytes: u64 = if (xfm.config.kv_offload_slab_bytes > 0)
                 xfm.config.kv_offload_slab_bytes
             else
-                cli_pool_bytes;
+                @import("../server_state.zig").kvOffloadRamOverrideBytes();
             const asked_slabs: u64 = if (pool_bytes > 0)
                 pool_bytes / geom.page_bytes
             else
                 min_slabs;
             const n_slabs: u32 = @intCast(@max(asked_slabs, min_slabs));
             // Short warmup stages (`<= 256` tok) stay dense-only, so size `max_slots` directly to
-            // `conc` (maximizing per-window pin headroom on tight pools like `--kv-offload-ram-gb 0.1`).
+            // `conc` (maximizing per-window pin headroom on tight benchmark pools).
             const max_slots: u8 = @intCast(@min(@max(conc, 1), offload.max_slots_cap));
             // When `n_slabs` has headroom above `requiredSlabs(max_slots, 4)`, raise per-window pin budget
             // up to 8192 so 4096-row wide prefill chunks (up to 64K+ context) run in 1 tiled pass and

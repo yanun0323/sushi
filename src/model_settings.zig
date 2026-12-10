@@ -1324,10 +1324,8 @@ pub const Server = struct {
     hf_cache: ?bool = null,
     /// Output script suppression mode (`off` | `cjk`); null = off.
     ban_script: ?script_ban.Script = null,
-    /// SSD KV-offload mode (`auto` | `off` | `on`); null = `auto`.
+    /// SSD KV-offload mode (`off` | `on`); null = `off`.
     kv_offload: ?kv_offload_types.Mode = null,
-    /// SSD KV-offload slab pool size in tenths of GiB (`0` = auto); null = auto.
-    kv_offload_ram_tenths: ?u32 = null,
     /// Absolute directory that holds the KV-offload `kvp/` sidecars; null = under the prefix-cache disk dir.
     kv_offload_dir: ?[]const u8 = null,
     /// MCP Board settings (`server.board.*`).
@@ -1339,19 +1337,14 @@ pub fn banScript(flag: ?script_ban.Script, file: ?script_ban.Script) setting_sou
     return setting_source.resolve(script_ban.Script, flag, file, .off);
 }
 
-/// SSD KV-offload mode: `--kv-offload` > `server.kv_offload` > `auto`.
+/// SSD KV-offload mode: `--kv-offload` > `server.kv_offload` > `off`.
 pub fn kvOffloadMode(flag: ?kv_offload_types.Mode, file: ?kv_offload_types.Mode) setting_source.Setting(kv_offload_types.Mode) {
-    return setting_source.resolve(kv_offload_types.Mode, flag, file, .auto);
-}
-
-/// SSD KV-offload slab pool tenths of GiB: `--kv-offload-ram-gb` > `server.kv_offload_ram_gb` > `0` (auto).
-pub fn kvOffloadRamTenths(flag: ?u32, file: ?u32) setting_source.Setting(u32) {
-    return setting_source.resolve(u32, flag, file, 0);
+    return setting_source.resolve(kv_offload_types.Mode, flag, file, .off);
 }
 
 /// The resolved offload `Config` handed to billing/load (`dir` borrows from the arguments).
-pub fn kvOffloadConfig(mode: kv_offload_types.Mode, ram_tenths: u32, dir: ?[]const u8) kv_offload_types.Config {
-    return .{ .mode = mode, .ram_gb = @as(f32, @floatFromInt(ram_tenths)) / 10.0, .dir = dir };
+pub fn kvOffloadConfig(mode: kv_offload_types.Mode, dir: ?[]const u8) kv_offload_types.Config {
+    return .{ .mode = mode, .dir = dir };
 }
 
 /// An automatic network look is on unless `--no-update-check` or the file turns it off.
@@ -1399,8 +1392,6 @@ pub fn server(self: *const Settings) Server {
                     if (val == .string) out.ban_script = script_ban.Script.parse(val.string);
                 } else if (comptime std.mem.eql(u8, spec.name, "kv_offload")) {
                     if (val == .string) out.kv_offload = settings_schema.parseKvOffloadMode(val.string);
-                } else if (comptime std.mem.eql(u8, spec.name, "kv_offload_ram_gb")) {
-                    out.kv_offload_ram_tenths = settings_schema.parseKvOffloadRamJsonTenths(val);
                 } else if (comptime std.mem.eql(u8, spec.name, "kv_offload_dir")) {
                     if (val == .string and std.fs.path.isAbsolute(val.string)) out.kv_offload_dir = val.string;
                 } else if (comptime FieldT == ?bool) {
@@ -1540,7 +1531,6 @@ pub const LaunchLocks = struct {
     hf_cache: Lock = .{},
     ban_script: Lock = .{},
     kv_offload: Lock = .{},
-    kv_offload_ram_gb: Lock = .{},
     kv_offload_dir: Lock = .{},
     fast_model: Lock = .{},
     mcp_root: Lock = .{},
@@ -2438,44 +2428,38 @@ test "model_settings: ban_script defaults off, honors file setting, validates ch
     try t.expectError(error.InvalidSetting, validate(spec, .{ .bool = true }));
 }
 
-test "model_settings: kv_offload keys default to auto/0/unset, honor the file, validate, and flags outrank the file" {
+test "model_settings: kv_offload keys default to off/unset, honor the file, validate, and flags outrank the file" {
     const t = std.testing;
-    try t.expectEqual(kv_offload_types.Mode.auto, kvOffloadMode(null, null).value);
+    try t.expectEqual(kv_offload_types.Mode.off, kvOffloadMode(null, null).value);
     try t.expectEqual(Source.default, kvOffloadMode(null, null).source);
     try t.expectEqual(kv_offload_types.Mode.on, kvOffloadMode(null, .on).value);
     try t.expectEqual(Source.model_settings, kvOffloadMode(null, .on).source);
     try t.expectEqual(kv_offload_types.Mode.off, kvOffloadMode(.off, .on).value);
     try t.expectEqual(Source.flag, kvOffloadMode(.off, .on).source);
-    try t.expectEqual(@as(u32, 0), kvOffloadRamTenths(null, null).value);
-    try t.expectEqual(@as(u32, 40), kvOffloadRamTenths(null, 40).value);
-    try t.expectEqual(@as(u32, 80), kvOffloadRamTenths(80, 40).value);
-    const cfg = kvOffloadConfig(.on, 85, "/x");
+    const cfg = kvOffloadConfig(.on, "/x");
     try t.expectEqual(kv_offload_types.Mode.on, cfg.mode);
-    try t.expectEqual(@as(f32, 8.5), cfg.ram_gb);
     try t.expectEqualStrings("/x", cfg.dir.?);
 
-    var s = try parse(t.allocator, "{\"server\":{\"kv_offload\":\"on\",\"kv_offload_ram_gb\":12.5,\"kv_offload_dir\":\"/var/kv\"}}");
+    var s = try parse(t.allocator, "{\"server\":{\"kv_offload\":\"on\",\"kv_offload_dir\":\"/var/kv\"}}");
     defer s.deinit();
     try t.expectEqual(@as(?kv_offload_types.Mode, .on), server(&s).kv_offload);
-    try t.expectEqual(@as(?u32, 125), server(&s).kv_offload_ram_tenths);
     try t.expectEqualStrings("/var/kv", server(&s).kv_offload_dir.?);
 
-    var bad = try parse(t.allocator, "{\"server\":{\"kv_offload\":\"maybe\",\"kv_offload_ram_gb\":1.25,\"kv_offload_dir\":\"relative\"}}");
+    var bad = try parse(t.allocator, "{\"server\":{\"kv_offload\":\"maybe\",\"kv_offload_dir\":\"relative\"}}");
     defer bad.deinit();
     try t.expectEqual(@as(?kv_offload_types.Mode, null), server(&bad).kv_offload);
-    try t.expectEqual(@as(?u32, null), server(&bad).kv_offload_ram_tenths);
     try t.expectEqual(@as(?[]const u8, null), server(&bad).kv_offload_dir);
+    // `auto` and the removed pool-size key are not settings any more.
+    var gone = try parse(t.allocator, "{\"server\":{\"kv_offload\":\"auto\",\"kv_offload_ram_gb\":4}}");
+    defer gone.deinit();
+    try t.expectEqual(@as(?kv_offload_types.Mode, null), server(&gone).kv_offload);
+    try t.expect(findKey(&server_keys, "kv_offload_ram_gb") == null);
 
     const mode_spec = findKey(&server_keys, "kv_offload").?;
-    for ([_][]const u8{ "auto", "off", "on" }) |w| try validate(mode_spec, .{ .string = w });
+    for ([_][]const u8{ "off", "on" }) |w| try validate(mode_spec, .{ .string = w });
+    try t.expectError(error.InvalidSetting, validate(mode_spec, .{ .string = "auto" }));
     try t.expectError(error.InvalidSetting, validate(mode_spec, .{ .string = "maybe" }));
     try t.expectError(error.InvalidSetting, validate(mode_spec, .{ .bool = true }));
-    const ram_spec = findKey(&server_keys, "kv_offload_ram_gb").?;
-    try validate(ram_spec, .{ .integer = 0 });
-    try validate(ram_spec, .{ .float = 12.5 });
-    try t.expectError(error.InvalidSetting, validate(ram_spec, .{ .float = 1.25 }));
-    try t.expectError(error.InvalidSetting, validate(ram_spec, .{ .integer = 513 }));
-    try t.expectError(error.InvalidSetting, validate(ram_spec, .{ .integer = -1 }));
     const dir_spec = findKey(&server_keys, "kv_offload_dir").?;
     try validate(dir_spec, .{ .string = "/var/kv" });
     try t.expectError(error.InvalidSetting, validate(dir_spec, .{ .string = "relative/kv" }));

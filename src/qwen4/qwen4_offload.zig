@@ -347,7 +347,13 @@ pub const Runtime = struct {
     dedup_tail_sub: []u8,
     dedup_ht_keys: []u32,
     dedup_ht_vals: []u32,
+    dedup_ht_gen: []u32,
     dedup_ht_mask: u32,
+    dedup_epoch: u32 = 0,
+    /// Persistent O(1) generation-stamped hash table for `fresh_miss_neighbors` (zero stack `@splat`).
+    prev_ht_keys: [2048]u32 = @splat(0),
+    prev_ht_gen: [2048]u32 = @splat(0),
+    prev_ht_epoch: u32 = 0,
 
     /// Per-(req_slot, layer_ord) offload state & rollback coordination.
     layers: [max_slots_cap][max_offload_layers]LayerSlotState = @splat(@splat(.{})),
@@ -404,6 +410,11 @@ pub const Runtime = struct {
     decode_steady_misses: std.atomic.Value(u64) = .init(0),
     decode_trunk_misses: std.atomic.Value(u64) = .init(0),
     decode_mtp_misses: std.atomic.Value(u64) = .init(0),
+    /// Per-round P0 miss outlier tracking for MTP `mtp_group_cost` guard (skips early cold-warmup spikes).
+    cold_round_misses: std.atomic.Value(u32) = .init(0),
+    cold_round_early: std.atomic.Value(bool) = .init(false),
+    cold_round_ema: u32 = 0,
+    cold_round_consec_skips: u8 = 0,
     prefill_p0_hits: std.atomic.Value(u64) = .init(0),
     prefill_p0_misses: std.atomic.Value(u64) = .init(0),
     prefill_promoted: std.atomic.Value(u64) = .init(0),
@@ -499,6 +510,7 @@ pub const Runtime = struct {
         const gov = opts.gov orelse governor_mod.global();
         const manager = try kv_offload.Manager.create(gpa, .{
             .geometry = opts.geometry,
+            .offloaded_layers = opts.offloaded_layers,
             .n_slabs = opts.n_slabs,
             .max_slots = opts.max_slots,
             .max_pages = opts.max_pages,
@@ -550,7 +562,9 @@ pub const Runtime = struct {
         errdefer gpa.free(dedup_ht_keys);
         const dedup_ht_vals = try gpa.alloc(u32, ht_cap);
         errdefer gpa.free(dedup_ht_vals);
-        @memset(dedup_ht_keys, std.math.maxInt(u32));
+        const dedup_ht_gen = try gpa.alloc(u32, ht_cap);
+        errdefer gpa.free(dedup_ht_gen);
+        @memset(dedup_ht_gen, 0);
 
         const self = try gpa.create(Runtime);
         errdefer gpa.destroy(self);
@@ -595,6 +609,7 @@ pub const Runtime = struct {
             .dedup_tail_sub = dedup_tail_sub,
             .dedup_ht_keys = dedup_ht_keys,
             .dedup_ht_vals = dedup_ht_vals,
+            .dedup_ht_gen = dedup_ht_gen,
             .dedup_ht_mask = @intCast(ht_cap - 1),
             .mtp_layer_ord = if (opts.mtp_kv != null)
                 (opts.mtp_layer_ord orelse @as(u8, @intCast(opts.offloaded_layers - 1)))
@@ -652,6 +667,7 @@ pub const Runtime = struct {
         gpa.free(self.dedup_tail_sub);
         gpa.free(self.dedup_ht_keys);
         gpa.free(self.dedup_ht_vals);
+        gpa.free(self.dedup_ht_gen);
         self.* = undefined;
     }
 
@@ -793,6 +809,30 @@ pub const Runtime = struct {
 
     // ── Request Lifecycle & Tail Slabs ───────────────────────────────────────────────────────────
 
+    /// Consumes the just-finished decode round's cold-offload P0 miss tally and returns `true`
+    /// if the round incurred a cold-warmup outlier spike (so `mtp_tick` skips folding that
+    /// outlier wall time into `mtp_group_cost`). Capped at 4 consecutive skips so sustained
+    /// high-offload steady-state workloads always converge normally.
+    pub fn consumeColdRoundFlag(self: *Runtime) bool {
+        const misses = self.cold_round_misses.swap(0, .acq_rel);
+        const was_early = self.cold_round_early.swap(false, .acq_rel);
+        const ema = self.cold_round_ema;
+        const is_outlier = misses > 64 and (was_early or ema == 0 or misses > ema *| 2 +| 128);
+        if (!was_early or self.cold_round_consec_skips >= 4) {
+            if (ema == 0) {
+                if (misses > 0) self.cold_round_ema = misses;
+            } else {
+                self.cold_round_ema = @intCast((@as(u64, ema) * 3 + misses) / 4);
+            }
+        }
+        if (is_outlier and self.cold_round_consec_skips < 4) {
+            self.cold_round_consec_skips += 1;
+            return true;
+        }
+        self.cold_round_consec_skips = 0;
+        return false;
+    }
+
     pub fn beginRequest(self: *Runtime, req_slot: u8, req_gen: u32, base: ?kv_offload.Manager.Base) !void {
         if (req_slot >= self.max_slots) return error.InvalidSlot;
         try self.manager.beginRequest(req_slot, req_gen, base);
@@ -801,6 +841,10 @@ pub const Runtime = struct {
         self.last_decode_layer[req_slot] = std.math.maxInt(u8);
         @memset(&self.last_layer_misses[req_slot], 1);
         self.req_decode_jobs.store(0, .monotonic);
+        self.cold_round_misses.store(0, .release);
+        self.cold_round_early.store(false, .release);
+        self.cold_round_ema = 0;
+        self.cold_round_consec_skips = 0;
         self.decode_early_misses.store(0, .monotonic);
         self.decode_steady_misses.store(0, .monotonic);
         self.decode_trunk_misses.store(0, .monotonic);
@@ -1768,6 +1812,7 @@ pub const Runtime = struct {
     fn p1WorkerMain(self: *Runtime) void {
         const io_ = io();
         var miss_buf: [p1_max_misses_per_layer]u32 = undefined;
+        var res_buf: [p1_max_hint_pages]bool = undefined;
         while (true) {
             self.p1_mu.lockUncancelable(io_);
             while (!self.p1_hint.valid and !self.p1_stop.load(.acquire)) {
@@ -1793,67 +1838,56 @@ pub const Runtime = struct {
                 },
             }
 
-            // Pre-filter candidate pages in pure RAM (`pool.isResident`, never holding `fetch_mu` or `p1_mu`).
+            // Pre-filter candidate pages in ONE `pool.mu` hold via `Pool.residentBatch` (`@prefetch` 8 ahead).
             // If primary `next_layer` (`L+1`) has 0 misses, cascade immediately to `alt_layer` (`L+2`).
             var fetch_layer = hint.next_layer;
             var n_miss: usize = 0;
             var n_hits: u64 = 0;
             var n_cand: usize = hint.n_pages;
-            var yielded_early = false;
-            for (hint.pages[0..n_cand], 0..) |pg, pi| {
-                if ((pi & 31) == 0 and pi > 0) {
-                    const yr = self.p1YieldReason(my_gen);
-                    if (yr != .none) {
-                        if (yr == .busy) _ = self.p1_dropped_busy.fetchAdd(1, .monotonic);
-                        yielded_early = true;
-                        break;
+            if (n_cand > 0) {
+                const hits = self.manager.pool.residentBatch(
+                    hint.req_slot,
+                    hint.req_gen,
+                    hint.next_layer,
+                    hint.pages[0..n_cand],
+                    res_buf[0..n_cand],
+                );
+                n_hits += hits;
+                if (hits < n_cand) {
+                    for (hint.pages[0..n_cand], 0..) |pg, pi| {
+                        if (!res_buf[pi]) {
+                            miss_buf[n_miss] = pg;
+                            n_miss += 1;
+                            if (n_miss >= p1_max_misses_per_layer) break;
+                        }
                     }
                 }
-                const key: kv_offload.PageKey = .{
-                    .req_slot = hint.req_slot,
-                    .layer = hint.next_layer,
-                    .req_gen = hint.req_gen,
-                    .page_id = pg,
-                };
-                if (self.manager.pool.isResident(key)) {
-                    n_hits += 1;
-                } else {
-                    miss_buf[n_miss] = pg;
-                    n_miss += 1;
-                    if (n_miss >= p1_max_misses_per_layer) break;
-                }
             }
-            if (!yielded_early and n_miss == 0 and hint.alt_n_pages > 0) {
+            if (n_miss == 0 and hint.alt_n_pages > 0 and self.p1YieldReason(my_gen) == .none) {
                 fetch_layer = hint.alt_layer;
                 const alt_cand: usize = hint.alt_n_pages;
                 n_cand += alt_cand;
-                for (hint.alt_pages[0..alt_cand], 0..) |pg, pi| {
-                    if ((pi & 31) == 0 and pi > 0) {
-                        const yr = self.p1YieldReason(my_gen);
-                        if (yr != .none) {
-                            if (yr == .busy) _ = self.p1_dropped_busy.fetchAdd(1, .monotonic);
-                            yielded_early = true;
-                            break;
+                const alt_hits = self.manager.pool.residentBatch(
+                    hint.req_slot,
+                    hint.req_gen,
+                    hint.alt_layer,
+                    hint.alt_pages[0..alt_cand],
+                    res_buf[0..alt_cand],
+                );
+                n_hits += alt_hits;
+                if (alt_hits < alt_cand) {
+                    for (hint.alt_pages[0..alt_cand], 0..) |pg, pi| {
+                        if (!res_buf[pi]) {
+                            miss_buf[n_miss] = pg;
+                            n_miss += 1;
+                            if (n_miss >= p1_max_misses_per_layer) break;
                         }
-                    }
-                    const key: kv_offload.PageKey = .{
-                        .req_slot = hint.req_slot,
-                        .layer = hint.alt_layer,
-                        .req_gen = hint.req_gen,
-                        .page_id = pg,
-                    };
-                    if (self.manager.pool.isResident(key)) {
-                        n_hits += 1;
-                    } else {
-                        miss_buf[n_miss] = pg;
-                        n_miss += 1;
-                        if (n_miss >= p1_max_misses_per_layer) break;
                     }
                 }
             }
             _ = self.p1_prefetches.fetchAdd(n_cand, .monotonic);
             if (n_hits > 0) _ = self.p1_hits.fetchAdd(n_hits, .monotonic);
-            if (yielded_early or n_miss == 0) continue;
+            if (n_miss == 0) continue;
 
             // Fetch actual misses in lock-free parallel QD=4 (`p1_micro_batch = 16`, 4×4 coalesced runs)
             // batches (never holding `fetch_mu` / `part_mu` so P0 never waits behind P1),
@@ -1987,7 +2021,10 @@ pub const Runtime = struct {
             var job_m: u64 = 0;
             for (req_misses[0..job.n_reqs]) |m| job_m += m;
             if (job_m > 0) {
+                const add_m: u32 = @intCast(@min(job_m, std.math.maxInt(u32)));
+                _ = self.cold_round_misses.fetchAdd(add_m, .release);
                 if (dj_idx < 50) {
+                    self.cold_round_early.store(true, .release);
                     _ = self.decode_early_misses.fetchAdd(job_m, .monotonic);
                 } else {
                     _ = self.decode_steady_misses.fetchAdd(job_m, .monotonic);
@@ -2082,23 +2119,197 @@ pub const Runtime = struct {
         }
     }
 
-    inline fn dedupInsert(self: *Runtime, page_id: u32, n_unique: *u32) !u32 {
+    inline fn nextDedupEpoch(self: *Runtime) u32 {
+        self.dedup_epoch +%= 1;
+        if (self.dedup_epoch == 0) {
+            @memset(self.dedup_ht_gen, 0);
+            self.dedup_epoch = 1;
+        }
+        return self.dedup_epoch;
+    }
+
+    inline fn nextPrevHtEpoch(self: *Runtime) u32 {
+        self.prev_ht_epoch +%= 1;
+        if (self.prev_ht_epoch == 0) {
+            @memset(&self.prev_ht_gen, 0);
+            self.prev_ht_epoch = 1;
+        }
+        return self.prev_ht_epoch;
+    }
+
+    inline fn dedupInsert(self: *Runtime, page_id: u32, epoch: u32, n_unique: *u32) !u32 {
         const mask = self.dedup_ht_mask;
-        const sentinel = std.math.maxInt(u32);
         var slot = (page_id *% 0x9E37_79B1) & mask;
         while (true) {
-            const k = self.dedup_ht_keys[slot];
-            if (k == page_id) return self.dedup_ht_vals[slot];
-            if (k == sentinel) {
+            const g = self.dedup_ht_gen[slot];
+            if (g != epoch) {
                 if (n_unique.* >= self.dedup_pages.len) return error.TooManyMisses;
                 const uid = n_unique.*;
+                self.dedup_ht_gen[slot] = epoch;
                 self.dedup_ht_keys[slot] = page_id;
                 self.dedup_ht_vals[slot] = uid;
                 self.dedup_pages[uid] = page_id;
                 n_unique.* = uid + 1;
                 return uid;
             }
+            if (self.dedup_ht_keys[slot] == page_id) return self.dedup_ht_vals[slot];
             slot = (slot + 1) & mask;
+        }
+    }
+
+    const Vec8I32 = @Vector(8, i32);
+    const Vec8U32 = @Vector(8, u32);
+    const Vec8U64 = @Vector(8, u64);
+
+    /// SIMD 8-wide division-free block -> (page_id, sub_blk, valid) for Qwen4 quant widths
+    /// (`bps = 2` BF16, `3` kv8, `4` kv6, `6`, `7` kv4), with exact scalar fallback for other `bps`.
+    pub inline fn blockToPageSubVec8(raw: Vec8I32, max_valid_blk: u32, bps: u32) struct {
+        pages: [8]u32,
+        subs: [8]u8,
+        valid: [8]bool,
+    } {
+        const zero_i: Vec8I32 = @splat(0);
+        const inv_i: Vec8I32 = @splat(invalid_block);
+        const max_u: Vec8U32 = @splat(max_valid_blk);
+        const raw_u: Vec8U32 = @bitCast(raw);
+        const valid_v = (raw >= zero_i) & (raw != inv_i) & (raw_u < max_u);
+        const safe_u: Vec8U32 = @select(u32, valid_v, raw_u, @as(Vec8U32, @splat(0)));
+
+        var pages_v: Vec8U32 = undefined;
+        var subs_v: Vec8U32 = undefined;
+        switch (bps) {
+            2 => {
+                pages_v = safe_u >> @splat(1);
+                subs_v = safe_u & @as(Vec8U32, @splat(1));
+            },
+            3 => {
+                // Exact for all u32: floor(x / 3) == (x * 0xAAAAAAAB) >> 33.
+                const wide: Vec8U64 = safe_u;
+                const q64: Vec8U64 = (wide *% @as(Vec8U64, @splat(0xAAAA_AAAB))) >> @splat(33);
+                pages_v = @truncate(q64);
+                subs_v = safe_u -% (pages_v *% @as(Vec8U32, @splat(3)));
+            },
+            4 => {
+                pages_v = safe_u >> @splat(2);
+                subs_v = safe_u & @as(Vec8U32, @splat(3));
+            },
+            6 => {
+                const wide: Vec8U64 = safe_u;
+                const q64: Vec8U64 = (wide *% @as(Vec8U64, @splat(0xAAAA_AAAB))) >> @splat(34);
+                pages_v = @truncate(q64);
+                subs_v = safe_u -% (pages_v *% @as(Vec8U32, @splat(6)));
+            },
+            7 => {
+                // Exact for all non-negative i32 (`x < 2^31`): floor(x / 7) == (x * 0x124924925) >> 35.
+                const wide: Vec8U64 = safe_u;
+                const q64: Vec8U64 = (wide *% @as(Vec8U64, @splat(0x1_2492_4925))) >> @splat(35);
+                pages_v = @truncate(q64);
+                subs_v = safe_u -% (pages_v *% @as(Vec8U32, @splat(7)));
+            },
+            else => {
+                const safe_arr: [8]u32 = safe_u;
+                var p_arr: [8]u32 = undefined;
+                var s_arr: [8]u8 = undefined;
+                for (0..8) |k| {
+                    p_arr[k] = safe_arr[k] / bps;
+                    s_arr[k] = @intCast(safe_arr[k] % bps);
+                }
+                return .{ .pages = p_arr, .subs = s_arr, .valid = valid_v };
+            },
+        }
+        const subs_u32: [8]u32 = subs_v;
+        var subs_u8: [8]u8 = undefined;
+        inline for (0..8) |k| subs_u8[k] = @intCast(subs_u32[k]);
+        return .{ .pages = pages_v, .subs = subs_u8, .valid = valid_v };
+    }
+
+    inline fn packRemapRangeSimd(
+        remap: [*]const u32,
+        subs: [*]const u8,
+        dedup_phys: [*]const SlabId,
+        dst: [*]i32,
+        start: usize,
+        count: usize,
+    ) void {
+        const sentinel = std.math.maxInt(u32);
+        const inv_v: Vec8I32 = @splat(invalid_block);
+        const sent_v: Vec8U32 = @splat(sentinel);
+        const shift_v: @Vector(8, u5) = @splat(4);
+        var i: usize = 0;
+        while (i + 8 <= count) : (i += 8) {
+            const idx = start + i;
+            if (i + 24 <= count) {
+                @prefetch(&remap[idx + 16], .{ .rw = .read, .locality = 1 });
+                @prefetch(&dst[idx + 16], .{ .rw = .write, .locality = 0 });
+            }
+            const uids: Vec8U32 = remap[idx..][0..8].*;
+            const is_sent = uids == sent_v;
+            const uid_arr: [8]u32 = uids;
+            var slab_arr: [8]u32 = undefined;
+            var sub_arr: [8]u32 = undefined;
+            inline for (0..8) |k| {
+                const u = uid_arr[k];
+                slab_arr[k] = if (u == sentinel) 0 else dedup_phys[u];
+                sub_arr[k] = subs[idx + k];
+            }
+            const packed_u: Vec8U32 = (@as(Vec8U32, slab_arr) << shift_v) | @as(Vec8U32, sub_arr);
+            const packed_i: Vec8I32 = @bitCast(packed_u);
+            const out_v: Vec8I32 = @select(i32, is_sent, inv_v, packed_i);
+            dst[idx..][0..8].* = out_v;
+        }
+        while (i < count) : (i += 1) {
+            const idx = start + i;
+            const uid = remap[idx];
+            dst[idx] = if (uid == sentinel)
+                invalid_block
+            else
+                SlabLayout.packPhysBlk(dedup_phys[uid], subs[idx]);
+        }
+    }
+
+    inline fn dedupRowRangeSimd(
+        self: *Runtime,
+        blk_src: [*]const i32,
+        row_off: usize,
+        count: usize,
+        max_valid_blk: u32,
+        bps: u32,
+        epoch: u32,
+        n_unique: *u32,
+    ) !void {
+        const sentinel = std.math.maxInt(u32);
+        const ht_mask = self.dedup_ht_mask;
+        var c: usize = 0;
+        while (c + 8 <= count) : (c += 8) {
+            if (c + 24 <= count) {
+                @prefetch(&blk_src[row_off + c + 16], .{ .rw = .read, .locality = 1 });
+            }
+            const raw: Vec8I32 = blk_src[row_off + c ..][0..8].*;
+            const dec = blockToPageSubVec8(raw, max_valid_blk, bps);
+            inline for (0..8) |k| {
+                if (k + 2 < 8 and dec.valid[k + 2]) {
+                    const pf_slot = (dec.pages[k + 2] *% 0x9E37_79B1) & ht_mask;
+                    @prefetch(&self.dedup_ht_gen[pf_slot], .{ .rw = .read, .locality = 3 });
+                }
+                if (!dec.valid[k]) {
+                    self.dedup_remap[row_off + c + k] = sentinel;
+                } else {
+                    self.dedup_remap[row_off + c + k] = try self.dedupInsert(dec.pages[k], epoch, n_unique);
+                    self.dedup_sub[row_off + c + k] = dec.subs[k];
+                }
+            }
+        }
+        while (c < count) : (c += 1) {
+            const raw_blk = blk_src[row_off + c];
+            if (raw_blk < 0 or raw_blk == invalid_block or @as(u32, @intCast(raw_blk)) >= max_valid_blk) {
+                self.dedup_remap[row_off + c] = sentinel;
+                continue;
+            }
+            const b_u: u32 = @intCast(raw_blk);
+            const pg: u32 = b_u / bps;
+            const sb: u8 = @intCast(b_u % bps);
+            self.dedup_remap[row_off + c] = try self.dedupInsert(pg, epoch, n_unique);
+            self.dedup_sub[row_off + c] = sb;
         }
     }
 
@@ -2109,10 +2320,15 @@ pub const Runtime = struct {
         const cols: usize = r.cols;
         const sentinel = std.math.maxInt(u32);
         const max_valid_blk: u32 = @intCast((@as(usize, r.logical_kL) + layout.ratio - 1) / layout.ratio);
+        const bps: u32 = layout.blocks_per_slab;
 
+        // O(1) epoch bump replaces O(ht_cap) `@memset(dedup_ht_keys, sentinel)` on every layer!
+        const epoch = self.nextDedupEpoch();
         var n_unique: u32 = 0;
         var out_misses: u32 = 0;
-        defer if (n_unique > 0) @memset(self.dedup_ht_keys, sentinel);
+        var committed_count: u32 = 0;
+        const is_mtp_layer = self.mtp_layer_ord != null and r.layer_ord == self.mtp_layer_ord.?;
+        const use_speculative = (!r.is_prefill) and r.kind == .rows and rows > 1 and !is_mtp_layer;
 
         if (r.kind == .rows) {
             for (0..rows) |s_row| {
@@ -2120,28 +2336,21 @@ pub const Runtime = struct {
                 const p: usize = (@as(usize, r.logical_kL) - rows) + s_row;
                 const complete: u32 = @intCast((p + 1) / layout.ratio);
                 const valid_cnt: usize = @min(@as(usize, complete), cols);
-                for (0..valid_cnt) |c| {
-                    const raw_blk = blk_src[row_off + c];
-                    if (raw_blk < 0 or raw_blk == invalid_block or @as(u32, @intCast(raw_blk)) >= max_valid_blk) {
-                        self.dedup_remap[row_off + c] = sentinel;
-                        continue;
-                    }
-                    const ps = layout.logicalToPageSub(@intCast(raw_blk));
-                    self.dedup_remap[row_off + c] = try self.dedupInsert(ps.page_id, &n_unique);
-                    self.dedup_sub[row_off + c] = @intCast(ps.sub_blk);
-                }
-                for (valid_cnt..cols) |c| {
-                    self.dedup_remap[row_off + c] = sentinel;
+                try self.dedupRowRangeSimd(blk_src, row_off, valid_cnt, max_valid_blk, bps, epoch, &n_unique);
+                if (valid_cnt < cols) {
+                    @memset(self.dedup_remap[row_off + valid_cnt .. row_off + cols], sentinel);
                 }
                 // Always resolve row `s_row`'s active incomplete tail block (`complete`) if `ntail > 0`.
                 const ntail: usize = (p + 1) - @as(usize, complete) * layout.ratio;
                 if (ntail > 0 and complete < max_valid_blk) {
                     const ps = layout.logicalToPageSub(complete);
-                    self.dedup_tail_remap[s_row] = try self.dedupInsert(ps.page_id, &n_unique);
+                    self.dedup_tail_remap[s_row] = try self.dedupInsert(ps.page_id, epoch, &n_unique);
                     self.dedup_tail_sub[s_row] = @intCast(ps.sub_blk);
                 } else {
                     self.dedup_tail_remap[s_row] = sentinel;
                 }
+                // Row 0 is the committed token; rows `1..rows-1` in trunk MTP verify are speculative drafts.
+                if (s_row == 0) committed_count = n_unique;
             }
         } else {
             const counts_src: [*]const i32 = @ptrFromInt(r.counts_ptr);
@@ -2149,16 +2358,7 @@ pub const Runtime = struct {
                 const row_off = t_idx * cols;
                 const cnt_raw = counts_src[t_idx];
                 const cnt: usize = if (cnt_raw <= 0) 0 else @min(@as(usize, @intCast(cnt_raw)), cols);
-                for (0..cnt) |c| {
-                    const raw_blk = blk_src[row_off + c];
-                    if (raw_blk < 0 or raw_blk == invalid_block or @as(u32, @intCast(raw_blk)) >= max_valid_blk) {
-                        self.dedup_remap[row_off + c] = sentinel;
-                        continue;
-                    }
-                    const ps = layout.logicalToPageSub(@intCast(raw_blk));
-                    self.dedup_remap[row_off + c] = try self.dedupInsert(ps.page_id, &n_unique);
-                    self.dedup_sub[row_off + c] = @intCast(ps.sub_blk);
-                }
+                try self.dedupRowRangeSimd(blk_src, row_off, cnt, max_valid_blk, bps, epoch, &n_unique);
             }
         }
 
@@ -2170,6 +2370,15 @@ pub const Runtime = struct {
                     r.req_slot,
                     r.layer_ord,
                     self.dedup_pages[0..n_unique],
+                    self.dedup_phys[0..n_unique],
+                    win_slot,
+                )
+            else if (use_speculative)
+                self.manager.fetchSpeculative(
+                    r.req_slot,
+                    r.layer_ord,
+                    self.dedup_pages[0..n_unique],
+                    committed_count,
                     self.dedup_phys[0..n_unique],
                     win_slot,
                 )
@@ -2198,6 +2407,15 @@ pub const Runtime = struct {
                             r.req_slot,
                             r.layer_ord,
                             self.dedup_pages[0..n_unique],
+                            self.dedup_phys[0..n_unique],
+                            win_slot,
+                        )
+                    else if (use_speculative)
+                        self.manager.fetchSpeculative(
+                            r.req_slot,
+                            r.layer_ord,
+                            self.dedup_pages[0..n_unique],
+                            committed_count,
                             self.dedup_phys[0..n_unique],
                             win_slot,
                         )
@@ -2246,15 +2464,9 @@ pub const Runtime = struct {
             }
         }
 
-        // Write bit-packed `(slab_id << 4) | sub_blk` into `phys_dst` (and `tail_dst` for `.rows`).
+        // Write bit-packed `(slab_id << 4) | sub_blk` into `phys_dst` via 8-wide `@Vector` SIMD + `@prefetch`.
         if (r.kind == .rows) {
-            for (0..rows * cols) |idx| {
-                const uid = self.dedup_remap[idx];
-                phys_dst[idx] = if (uid == sentinel)
-                    invalid_block
-                else
-                    SlabLayout.packPhysBlk(self.dedup_phys[uid], self.dedup_sub[idx]);
-            }
+            packRemapRangeSimd(self.dedup_remap.ptr, self.dedup_sub.ptr, self.dedup_phys.ptr, phys_dst, 0, rows * cols);
             for (0..rows) |s_row| {
                 const uid = self.dedup_tail_remap[s_row];
                 tail_dst[s_row] = if (uid == sentinel)
@@ -2269,37 +2481,31 @@ pub const Runtime = struct {
                 const row_off = t_idx * cols;
                 const cnt_raw = counts_src[t_idx];
                 const cnt: usize = if (cnt_raw <= 0) 0 else @min(@as(usize, @intCast(cnt_raw)), cols);
-                for (0..cnt) |c| {
-                    const idx = row_off + c;
-                    const uid = self.dedup_remap[idx];
-                    phys_dst[idx] = if (uid == sentinel)
-                        invalid_block
-                    else
-                        SlabLayout.packPhysBlk(self.dedup_phys[uid], self.dedup_sub[idx]);
-                }
+                packRemapRangeSimd(self.dedup_remap.ptr, self.dedup_sub.ptr, self.dedup_phys.ptr, phys_dst, row_off, cnt);
             }
         }
 
         // Record unique pages for next step's Phase-1 host-predictive prefetch, and capture `+/-1`
-        // spatial neighbors of newly-attended pages whenever this decode step incurred P0 misses.
+        // spatial neighbors of newly-attended pages via O(1) generation-stamped `prev_ht` (zero `@splat`).
         const off_l: usize = self.offloaded_layers;
         const hist_idx = @as(usize, r.req_slot) * off_l + r.layer_ord;
         self.fresh_miss_neighbors_n = 0;
         if (!r.is_prefill and out_misses > 0 and n_unique > 0) {
             const old_n = @min(self.prev_pages_len[hist_idx], 1024);
             const old_slice = self.prev_pages_buf[hist_idx * self.prev_cap ..][0..old_n];
-            var prev_ht: [2048]u32 = @splat(sentinel);
+            const prev_ep = self.nextPrevHtEpoch();
             for (old_slice) |op| {
                 var slot = (op *% 0x9E37_79B1) & 2047;
-                while (prev_ht[slot] != sentinel and prev_ht[slot] != op) slot = (slot + 1) & 2047;
-                prev_ht[slot] = op;
+                while (self.prev_ht_gen[slot] == prev_ep and self.prev_ht_keys[slot] != op) slot = (slot + 1) & 2047;
+                self.prev_ht_gen[slot] = prev_ep;
+                self.prev_ht_keys[slot] = op;
             }
             const page_count: u32 = @intCast((@as(usize, r.logical_kL) + layout.page_tokens - 1) / layout.page_tokens);
             for (self.dedup_pages[0..n_unique]) |pg| {
                 var slot = (pg *% 0x9E37_79B1) & 2047;
                 var was_prev = false;
-                while (prev_ht[slot] != sentinel) : (slot = (slot + 1) & 2047) {
-                    if (prev_ht[slot] == pg) {
+                while (self.prev_ht_gen[slot] == prev_ep) : (slot = (slot + 1) & 2047) {
+                    if (self.prev_ht_keys[slot] == pg) {
                         was_prev = true;
                         break;
                     }

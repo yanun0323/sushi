@@ -8,8 +8,9 @@ const std = @import("std");
 /// allocates an external `MTLBuffer` for a pool adds and subtracts that buffer's length the same way.
 pub var slab_bytes: std.atomic.Value(u64) = .init(0);
 
-/// `--kv-offload auto|off|on`.
-pub const Mode = enum(u8) { auto, off, on };
+/// `--kv-offload on|off` (default `off`). With `on` the D97 plan sizes the slab pool itself (`autoSlabPoolBytes`);
+/// there is no user-facing pool size.
+pub const Mode = enum(u8) { off, on };
 
 /// How a sparse layer's page set reaches the slab pool before its attention reads it (plan §5).
 pub const Policy = enum(u8) { exact_lookahead, host_predictive_exact, inline_cached };
@@ -85,12 +86,44 @@ pub const PageGeometry = struct {
 };
 
 pub const Config = struct {
-    mode: Mode = .auto,
-    /// RAM given to the slab pool in GiB; `0` means the D97 plan sizes it.
-    ram_gb: f32 = 0,
+    mode: Mode = .off,
     /// Sidecar root (`<dir>/kvp/` holds the page files); null keeps pages RAM-only.
     dir: ?[]const u8 = null,
 };
+
+/// Slabs of headroom the evictor keeps beyond the pinned tails and windows (`PageGeometry.requiredSlabs`).
+pub const auto_lru_headroom_slabs: u32 = 4;
+/// The auto pool targets `auto_working_set_num / auto_working_set_den` (`4.5x`) times the summed per-layer unique
+/// pages of one resolution window, so a depth-6 MTP verify (7 rows' union) and layer-to-layer overlap stay resident
+/// at <= 10% decode overhead (~384 MiB on Qwen4-35B-A3B c=1).
+pub const auto_working_set_num: u64 = 9;
+pub const auto_working_set_den: u64 = 2;
+/// The auto pool is rounded up to this granule.
+pub const auto_pool_granule_bytes: u64 = 64 << 20;
+/// The auto pool never exceeds `avail_room / auto_room_divisor` (a 6th of the room the plan may use,
+/// leaving >= 83% of remaining headroom for per-token context growth).
+pub const auto_room_divisor: u64 = 6;
+
+/// D97's deterministic slab-pool size for `--kv-offload on`: `4.5x` the summed unique pages of one window across
+/// `max_conc` requests and every offloaded layer, plus the pinned tails and LRU headroom, rounded up to
+/// `auto_pool_granule_bytes`, clamped between the static admission minimum (`PageGeometry.requiredSlabs`: the evictor
+/// can never find every slab pinned) and `avail_room / auto_room_divisor` (page-aligned; the minimum wins when the
+/// room is smaller). `override_bytes != 0` (the internal `SUSHI_KV_OFFLOAD_RAM_MB` benchmark knob) replaces the
+/// target but is still raised to the minimum. 0 when the geometry offloads nothing. Pure: no globals, no I/O.
+pub fn autoSlabPoolBytes(g: PageGeometry, max_conc: u32, avail_room: u64, override_bytes: u64) u64 {
+    if (g.offloaded_layers == 0 or g.page_bytes == 0) return 0;
+    const conc: u32 = @max(max_conc, 1);
+    const page: u64 = g.page_bytes;
+    const min_bytes: u64 = g.requiredSlabs(conc, auto_lru_headroom_slabs) *| page;
+    if (override_bytes != 0) return @max(override_bytes -| (override_bytes % page), min_bytes);
+    const window: u64 = @as(u64, conc) *| g.offloaded_layers *| g.max_unique_pages_per_window;
+    const ws_slabs: u64 = (window *| auto_working_set_num +| (auto_working_set_den - 1)) / auto_working_set_den;
+    const wanted: u64 = (ws_slabs +| g.activeTailSlabs(conc) +| auto_lru_headroom_slabs) *| page;
+    const cap_raw: u64 = avail_room / auto_room_divisor;
+    const cap: u64 = cap_raw -| (cap_raw % page);
+    const rounded = std.mem.alignForward(u64, wanted, auto_pool_granule_bytes);
+    return @max(min_bytes, @min(rounded, cap));
+}
 
 /// Counters snapshot (`KvOffloadManager.stats`).
 pub const OffloadStats = struct {
@@ -175,6 +208,38 @@ test "geometry required slabs matches plan 4.1 and HostPlan admits the largest f
     const plan2 = HostPlan.compute(g, (4 * 269 + 10) * 16384, 4, 10);
     try std.testing.expect(plan2.admitsRequested());
     try std.testing.expectEqual(@as(u32, 0), HostPlan.compute(g, 1024, 2, 0).admitted_c);
+}
+
+test "autoSlabPoolBytes: deterministic, granule-rounded, clamped between the static minimum and the room cap, and honors the override above the minimum" {
+    const t = std.testing;
+    const MiB: u64 = 1 << 20;
+    const GiB: u64 = 1 << 30;
+    // Qwen4-35B-A3B resident: 10 trunk QSA layers, 513 unique pages per window -> 4.5x = ~361 MiB -> 384 MiB granule.
+    const g10: PageGeometry = .{ .offloaded_layers = 10, .max_unique_pages_per_window = 513, .max_pinned_windows = 2 };
+    try t.expectEqual(@as(u64, 384) * MiB, autoSlabPoolBytes(g10, 1, 32 * GiB, 0));
+    // Qwen4 + MTP: 11 offloaded layers, 513 unique pages per window, 3 pinned tails, 2 pinned windows.
+    const g: PageGeometry = .{ .offloaded_layers = 11, .max_unique_pages_per_window = 513, .max_pinned_windows = 2 };
+    const min1 = g.requiredSlabs(1, auto_lru_headroom_slabs) * g.page_bytes;
+    // 4.5 x (11 * 513) slabs + tails + headroom = ~397 MiB, rounded up to a 64 MiB granule = 448 MiB.
+    const auto1 = autoSlabPoolBytes(g, 1, 32 * GiB, 0);
+    try t.expectEqual(@as(u64, 448) * MiB, auto1);
+    try t.expectEqual(auto1, autoSlabPoolBytes(g, 1, 32 * GiB, 0));
+    try t.expect(auto1 >= min1 and auto1 % auto_pool_granule_bytes == 0 and auto1 % g.page_bytes == 0);
+    // More concurrency, more pool, never below the static admission minimum for that concurrency.
+    const auto4 = autoSlabPoolBytes(g, 4, 128 * GiB, 0);
+    try t.expect(auto4 > auto1);
+    try t.expect(auto4 >= g.requiredSlabs(4, auto_lru_headroom_slabs) * g.page_bytes);
+    // The room cap (avail_room / 6, page-aligned) shrinks the pool, and the admission minimum always wins.
+    const cap_1g = (1 * GiB / auto_room_divisor) - ((1 * GiB / auto_room_divisor) % g.page_bytes);
+    try t.expectEqual(cap_1g, autoSlabPoolBytes(g, 1, 1 * GiB, 0));
+    try t.expectEqual(@as(u64, 0), autoSlabPoolBytes(g, 1, 1 * GiB, 0) % g.page_bytes);
+    try t.expectEqual(min1, autoSlabPoolBytes(g, 1, 64 * MiB, 0));
+    // The benchmark override replaces the target (page aligned) but is raised to the minimum.
+    try t.expectEqual(@as(u64, 100) * MiB, autoSlabPoolBytes(g, 1, 32 * GiB, 100 * MiB));
+    try t.expectEqual(min1, autoSlabPoolBytes(g, 1, 32 * GiB, 1 * MiB));
+    // Nothing offloadable, nothing pooled.
+    try t.expectEqual(@as(u64, 0), autoSlabPoolBytes(.{}, 1, 32 * GiB, 0));
+    try t.expectEqual(@as(u64, 0), autoSlabPoolBytes(.{ .offloaded_layers = 4, .page_bytes = 0 }, 1, 32 * GiB, 0));
 }
 
 test "OffloadStats hit rate" {

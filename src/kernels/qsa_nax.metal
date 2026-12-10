@@ -24,7 +24,7 @@ const ushort warp=simdgroup_index_in_threadgroup;
 const ushort lane=thread_index_in_simdgroup;
 const int tid=thread_index_in_threadgroup;
 const int p=kL-qL+s, complete=(p+1)/RATIO;
-const int sel_len=min(complete,KB)*RATIO, tail_start=complete*RATIO;
+const int sel_blks=min(complete,KB), sel_len=sel_blks*RATIO, tail_start=complete*RATIO;
 const int L=sel_len+p+1-tail_start;
 const device int* blk=blocks+(long)bb*blocks_strides[0]+(long)s*blocks_strides[1];
 #ifdef QSA_SLAB
@@ -55,32 +55,66 @@ float2 max_score=float2(-3e38f),sum_score=float2(0.0f);
 const float scale=scl[0]*1.44269504088896340736f;
 for(int t0=0;t0<L;t0+=BK) {
   const int rows=min(BK,L-t0);
+#ifdef QSA_SLAB
+  const bool USE_SHUFFLE = (BK % RATIO == 0) && ((BK / RATIO) <= 32);
+  const int NBLK = USE_SHUFFLE ? (BK / RATIO) : 1;
+  int lane_pb = -1;
+  bool lane_is_tail = false;
+  if (USE_SHUFFLE) {
+    const int b0 = t0 / RATIO;
+    if (lane < NBLK) {
+      const int bi = b0 + int(lane);
+      if (bi * RATIO < L) {
+        lane_is_tail = (bi >= sel_blks);
+        const int pb_raw = lane_is_tail ? s_tail_phys : blk[bi];
+        if (pb_raw >= 0 && (uint(pb_raw) >> 4) < uint(n_slabs)) {
+          lane_pb = pb_raw;
+        }
+      }
+    }
+  }
+  const bool all_slab = USE_SHUFFLE && !metal::simd_any(lane_is_tail);
+#endif
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for(int i=tid;i<BK*32;i+=64) {
     int r=i>>5,c=i&31; uint4 value=uint4(0);
-    if(r<rows) {
 #ifdef QSA_SLAB
-      const int vi=t0+r;
-      const int bi=vi/RATIO;
-      const int pb=(vi<sel_len)?blk[bi]:s_tail_phys;
-      const int in_blk=(vi<sel_len)?(vi-bi*RATIO):(vi-sel_len);
-      if(pb>=0 && (uint(pb)>>4)<uint(n_slabs)) {
-        const ulong bbase=sushi_qsa_slab_blk_base(pb,page_bytes,blk_bytes);
-        const ulong ridx=ulong(hk*RATIO+in_blk);
-        const device uint32_t* kq_p=(const device uint32_t*)(slab+bbase+ulong(off_kq)+ridx*q_row_bytes);
-        const device T* ks_p=(const device T*)(slab+bbase+ulong(off_ks)+ridx*s_row_bytes);
-        const device T* kb_p=(const device T*)(slab+bbase+ulong(off_kb)+ridx*s_row_bytes);
-        value=sushi_qsa_unpack8<T>(kq_p,ks_p,kb_p,c,BITS,GS);
+    if (USE_SHUFFLE) {
+      const int lb = r / RATIO;
+      const int pb = metal::simd_shuffle(lane_pb, ushort(lb));
+      if (r < rows && pb >= 0) {
+        const int in_blk = all_slab ? (r - lb * RATIO) : ((t0 + r < sel_len) ? (r - lb * RATIO) : (t0 + r - sel_len));
+        const ulong bbase = sushi_qsa_slab_blk_base(pb, page_bytes, blk_bytes);
+        const ulong ridx = ulong(hk * RATIO + in_blk);
+        const device uint32_t* kq_p = (const device uint32_t*)(slab + bbase + ulong(off_kq) + ridx * q_row_bytes);
+        const device T* ks_p = (const device T*)(slab + bbase + ulong(off_ks) + ridx * s_row_bytes);
+        const device T* kb_p = (const device T*)(slab + bbase + ulong(off_kb) + ridx * s_row_bytes);
+        value = sushi_qsa_unpack8<T>(kq_p, ks_p, kb_p, c, BITS, GS);
       }
+    } else if (r < rows) {
+      const int vi = t0 + r;
+      const int bi = vi / RATIO;
+      const int pb = (vi < sel_len) ? blk[bi] : s_tail_phys;
+      const int in_blk = (vi < sel_len) ? (vi - bi * RATIO) : (vi - sel_len);
+      if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
+        const ulong bbase = sushi_qsa_slab_blk_base(pb, page_bytes, blk_bytes);
+        const ulong ridx = ulong(hk * RATIO + in_blk);
+        const device uint32_t* kq_p = (const device uint32_t*)(slab + bbase + ulong(off_kq) + ridx * q_row_bytes);
+        const device T* ks_p = (const device T*)(slab + bbase + ulong(off_ks) + ridx * s_row_bytes);
+        const device T* kb_p = (const device T*)(slab + bbase + ulong(off_kb) + ridx * s_row_bytes);
+        value = sushi_qsa_unpack8<T>(kq_p, ks_p, kb_p, c, BITS, GS);
+      }
+    }
 #else
+    if(r<rows) {
       int pos=sushi_qsa_pos(blk,t0+r,sel_len,tail_start,RATIO);
 #if QSA_PACKED
       value=sushi_qsa_unpack8<T>(Kp+(long)pos*k_strides[2],Kscp+(long)pos*ksc_strides[2],Kbip+(long)pos*kbi_strides[2],c,BITS,GS);
 #else
       value=*((const device uint4*)(Kp+(long)pos*k_strides[2])+c);
 #endif
-#endif
     }
+#endif
     *((threadgroup uint4*)(KV+r*LD)+c)=value;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -126,29 +160,43 @@ for(int t0=0;t0<L;t0+=BK) {
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for(int i=tid;i<BK*32;i+=64) {
     int r=i>>5,c=i&31; uint4 value=uint4(0);
-    if(r<rows) {
 #ifdef QSA_SLAB
-      const int vi=t0+r;
-      const int bi=vi/RATIO;
-      const int pb=(vi<sel_len)?blk[bi]:s_tail_phys;
-      const int in_blk=(vi<sel_len)?(vi-bi*RATIO):(vi-sel_len);
-      if(pb>=0 && (uint(pb)>>4)<uint(n_slabs)) {
-        const ulong bbase=sushi_qsa_slab_blk_base(pb,page_bytes,blk_bytes);
-        const ulong ridx=ulong(hk*RATIO+in_blk);
-        const device uint32_t* vq_p=(const device uint32_t*)(slab+bbase+ulong(off_vq)+ridx*q_row_bytes);
-        const device T* vs_p=(const device T*)(slab+bbase+ulong(off_vs)+ridx*s_row_bytes);
-        const device T* vb_p=(const device T*)(slab+bbase+ulong(off_vb)+ridx*s_row_bytes);
-        value=sushi_qsa_unpack8<T>(vq_p,vs_p,vb_p,c,BITS,GS);
+    if (USE_SHUFFLE) {
+      const int lb = r / RATIO;
+      const int pb = metal::simd_shuffle(lane_pb, ushort(lb));
+      if (r < rows && pb >= 0) {
+        const int in_blk = all_slab ? (r - lb * RATIO) : ((t0 + r < sel_len) ? (r - lb * RATIO) : (t0 + r - sel_len));
+        const ulong bbase = sushi_qsa_slab_blk_base(pb, page_bytes, blk_bytes);
+        const ulong ridx = ulong(hk * RATIO + in_blk);
+        const device uint32_t* vq_p = (const device uint32_t*)(slab + bbase + ulong(off_vq) + ridx * q_row_bytes);
+        const device T* vs_p = (const device T*)(slab + bbase + ulong(off_vs) + ridx * s_row_bytes);
+        const device T* vb_p = (const device T*)(slab + bbase + ulong(off_vb) + ridx * s_row_bytes);
+        value = sushi_qsa_unpack8<T>(vq_p, vs_p, vb_p, c, BITS, GS);
       }
+    } else if (r < rows) {
+      const int vi = t0 + r;
+      const int bi = vi / RATIO;
+      const int pb = (vi < sel_len) ? blk[bi] : s_tail_phys;
+      const int in_blk = (vi < sel_len) ? (vi - bi * RATIO) : (vi - sel_len);
+      if (pb >= 0 && (uint(pb) >> 4) < uint(n_slabs)) {
+        const ulong bbase = sushi_qsa_slab_blk_base(pb, page_bytes, blk_bytes);
+        const ulong ridx = ulong(hk * RATIO + in_blk);
+        const device uint32_t* vq_p = (const device uint32_t*)(slab + bbase + ulong(off_vq) + ridx * q_row_bytes);
+        const device T* vs_p = (const device T*)(slab + bbase + ulong(off_vs) + ridx * s_row_bytes);
+        const device T* vb_p = (const device T*)(slab + bbase + ulong(off_vb) + ridx * s_row_bytes);
+        value = sushi_qsa_unpack8<T>(vq_p, vs_p, vb_p, c, BITS, GS);
+      }
+    }
 #else
+    if(r<rows) {
       int pos=sushi_qsa_pos(blk,t0+r,sel_len,tail_start,RATIO);
 #if QSA_PACKED
       value=sushi_qsa_unpack8<T>(Vp+(long)pos*v_strides[2],Vscp+(long)pos*vsc_strides[2],Vbip+(long)pos*vbi_strides[2],c,BITS,GS);
 #else
       value=*((const device uint4*)(Vp+(long)pos*v_strides[2])+c);
 #endif
-#endif
     }
+#endif
     *((threadgroup uint4*)(KV+r*LD)+c)=value;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -251,13 +299,44 @@ float max_s[2] = {-FLT_MAX, -FLT_MAX};
 float sum_s[2] = {0.0f, 0.0f};
 
 const int full_steps = nsel / SB;
-#ifdef QSA_SLAB
-auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : tq_tail_phys; };
-#else
-auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : complete; };
-#endif
 int nrow_b[4];
 int ncol_n[2];
+#ifdef QSA_SLAB
+auto fetch_full = [&](int u0) {
+  int lane_pb = -1;
+  if (lane < SB) {
+    const int pb_raw = blk[u0 + int(lane)];
+    if (pb_raw >= 0 && (uint(pb_raw) >> 4) < uint(n_slabs)) {
+      lane_pb = pb_raw;
+    }
+  }
+  UNROLL for (short r = 0; r < 4; ++r) {
+    const ushort idx = ushort((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
+    nrow_b[r] = simd_shuffle(lane_pb, idx);
+  }
+};
+auto fetch_tail = [&](int u0) {
+  int lane_pb = -1;
+  if (lane < SB) {
+    const int u = u0 + int(lane);
+    if (u < U) {
+      const int pb_raw = (u < nsel) ? blk[u] : tq_tail_phys;
+      if (pb_raw >= 0 && (uint(pb_raw) >> 4) < uint(n_slabs)) {
+        lane_pb = pb_raw;
+      }
+    }
+  }
+  UNROLL for (short r = 0; r < 4; ++r) {
+    const ushort idx = ushort((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
+    nrow_b[r] = simd_shuffle(lane_pb, idx);
+  }
+  UNROLL for (short f = 0; f < 2; ++f) {
+    const int u = u0 + 4 * f + (fn >> 2);
+    ncol_n[f] = u < nsel ? 4 : (u < U ? ntail : 0);
+  }
+};
+#else
+auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : complete; };
 auto fetch_full = [&](int u0) {
   UNROLL for (short r = 0; r < 4; ++r) {
     const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
@@ -267,17 +346,14 @@ auto fetch_full = [&](int u0) {
 auto fetch_tail = [&](int u0) {
   UNROLL for (short r = 0; r < 4; ++r) {
     const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
-#ifdef QSA_SLAB
-    nrow_b[r] = u < U ? blk_at(u) : -1;
-#else
     nrow_b[r] = u < U ? blk_at(u) : 0;
-#endif
   }
   UNROLL for (short f = 0; f < 2; ++f) {
     const int u = u0 + 4 * f + (fn >> 2);
     ncol_n[f] = u < nsel ? 4 : (u < U ? ntail : 0);
   }
 };
+#endif
 if (full_steps > 0) {
   fetch_full(0);
 } else if (nsteps > 0) {
@@ -291,7 +367,7 @@ if (full_steps > 0) {
   bool row_ok_s[4]; \
   UNROLL for (short r = 0; r < 4; ++r) { \
     const int pb = nrow_b[r]; \
-    row_ok_s[r] = (pb >= 0) && ((uint(pb) >> 4) < uint(n_slabs)); \
+    row_ok_s[r] = (pb >= 0); \
     const ulong base = row_ok_s[r] \
         ? (sushi_qsa_slab_blk_base(pb, page_bytes, blk_bytes) + ulong(kvh * 4 + (fm & 3)) * 512ul) \
         : 0ul; \

@@ -88,9 +88,12 @@ pub const Options = struct {
 pub const BillEnv = struct {
     arch: Options = .{},
     flag_use: arch_flags.LaunchFlagUse = .{},
-    /// `--kv-offload` / `--kv-offload-ram-gb` / `--kv-offload-dir` as plain values (`dir` borrows from the caller); pure
-    /// like the rest of the env, so an offline `memory-bill` run and a live load price the same offload plan.
+    /// `--kv-offload` / `--kv-offload-dir` as plain values (`dir` borrows from the caller); pure like the rest of the
+    /// env, so an offline `memory-bill` run and a live load price the same offload plan (the pool size is D97's:
+    /// `kv_offload_types.autoSlabPoolBytes`, with `kv_offload_ram_override_bytes` the benchmark-only override).
     kv_offload: kv_offload_types.Config = .{},
+    /// `SUSHI_KV_OFFLOAD_RAM_MB` as bytes (0 = unset): a benchmark knob that pins the auto pool, never a user flag.
+    kv_offload_ram_override_bytes: u64 = 0,
 
     /// This env with SSD KV-offload settings; every other field is unchanged.
     pub fn withKvOffload(self: BillEnv, cfg: kv_offload_types.Config) BillEnv {
@@ -99,10 +102,16 @@ pub const BillEnv = struct {
         return out;
     }
 
-    /// Whether `config`'s arch has anything to offload under this env's mode (`off` never; `auto` and `on` need a
-    /// supported arch geometry). Whether `auto` actually activates is decided by the room math at load.
+    /// Whether `config`'s arch has anything to offload under this env's mode (`off` never; `on` needs a supported
+    /// arch geometry).
     pub fn kvOffloadEligible(self: BillEnv, config: *const model.ModelConfig) bool {
         return self.kv_offload.mode != .off and arch_kv_offload.supported(config);
+    }
+
+    /// Stamps this env's D97 KV-offload plan onto `config` (`arch_kv_offload.planOnConfig`): call after
+    /// `max_concurrent` is resolved, since the auto slab pool scales with it.
+    pub fn planKvOffload(self: BillEnv, config: *model.ModelConfig, kv_bits: u8, avail_room: u64) void {
+        arch_kv_offload.planOnConfig(config, self.kv_offload, kv_bits, avail_room, self.kv_offload_ram_override_bytes);
     }
 
     pub fn fromOptions(
@@ -303,14 +312,14 @@ test "arch/memory_bill: envelopeArchName resolves for static-bill archs and retu
 test "arch/memory_bill: BillEnv carries KV-offload settings as plain values and eligibility needs mode != off and a supported arch" {
     const testing = std.testing;
     const base: BillEnv = .{};
-    try testing.expectEqual(kv_offload_types.Mode.auto, base.kv_offload.mode);
+    try testing.expectEqual(kv_offload_types.Mode.off, base.kv_offload.mode);
     try testing.expectEqual(@as(?[]const u8, null), base.kv_offload.dir);
-    const env = base.withKvOffload(.{ .mode = .on, .ram_gb = 8.5, .dir = "/var/kv" });
+    try testing.expectEqual(@as(u64, 0), base.kv_offload_ram_override_bytes);
+    const env = base.withKvOffload(.{ .mode = .on, .dir = "/var/kv" });
     try testing.expectEqual(kv_offload_types.Mode.on, env.kv_offload.mode);
-    try testing.expectEqual(@as(f32, 8.5), env.kv_offload.ram_gb);
     try testing.expectEqualStrings("/var/kv", env.kv_offload.dir.?);
     // `withKvOffload` leaves every other field alone and never mutates the receiver.
-    try testing.expectEqual(kv_offload_types.Mode.auto, base.kv_offload.mode);
+    try testing.expectEqual(kv_offload_types.Mode.off, base.kv_offload.mode);
     const unknown: model.ModelConfig = .{ .model_type = "unknown_dense_test" };
     try testing.expect(!env.kvOffloadEligible(&unknown));
     try testing.expect(!base.withKvOffload(.{ .mode = .off }).kvOffloadEligible(&unknown));
