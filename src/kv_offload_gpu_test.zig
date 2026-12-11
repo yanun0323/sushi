@@ -649,3 +649,44 @@ test "kv_offload GPU: canSuspendExecution refuses active offload pins and suspen
     core.resumeExecution(saved);
     try t.expect(core.canSuspendExecution());
 }
+
+test "kv_offload GPU: 2D [n_slabs, page_bytes] TensorShape wrap handles >= 2 GiB without c_int overflow" {
+    try api.requireGpu();
+    const t = std.testing;
+    const storage = @import("tensor/storage.zig");
+
+    // 245,760 slabs * 16,384 bytes = 4,026,531,840 bytes (3.75 GiB > maxInt(c_int) = 2,147,483,647).
+    // A 1D `&.{@intCast(pool_bytes)}` shape would panic/overflow `c_int`, whereas 2D `[n_slabs, page_bytes]`
+    // keeps every dimension well inside `c_int` while preserving exact `u64`/`usize` total byte count.
+    const n_slabs_big: usize = 245_760;
+    const total_big: usize = n_slabs_big * page_bytes;
+    try t.expect(total_big > @as(usize, std.math.maxInt(c_int)));
+
+    var dummy_store: storage.Store = undefined;
+    var big_tensor: storage.Tensor = .{
+        .store = &dummy_store,
+        .offset = 0,
+        .dtype = .uint8,
+        .ndim = 2,
+        .shape = .{ @intCast(n_slabs_big), @intCast(page_bytes), 0, 0, 0, 0, 0, 0 },
+        .strides = .{ page_bytes, 1, 0, 0, 0, 0, 0, 0 },
+    };
+    try t.expectEqual(@as(u8, 2), big_tensor.ndim);
+    try t.expectEqual(@as(c_int, @intCast(n_slabs_big)), big_tensor.shape[0]);
+    try t.expectEqual(@as(c_int, @intCast(page_bytes)), big_tensor.shape[1]);
+    try t.expectEqual(total_big, big_tensor.size());
+    try t.expectEqual(total_big, big_tensor.nbytes());
+    try t.expectEqual(total_big, big_tensor.reach());
+
+    // Verify a real GPU ExternalSlab wraps cleanly with 2D `&.{ n_slabs, page_bytes }` uint8 view.
+    const n_slabs_gpu: usize = 64;
+    const slab = try api.allocExternalSlab(n_slabs_gpu * page_bytes);
+    defer api.freeExternalSlab(slab);
+
+    const arr = try api.wrapExternalSlab(slab, 0, &.{ @intCast(n_slabs_gpu), @intCast(page_bytes) }, .uint8);
+    defer api.free(arr);
+    const sh = api.getShape(arr);
+    try t.expectEqual(@as(usize, 2), sh.len);
+    try t.expectEqual(@as(c_int, @intCast(n_slabs_gpu)), sh[0]);
+    try t.expectEqual(@as(c_int, @intCast(page_bytes)), sh[1]);
+}

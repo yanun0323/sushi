@@ -415,6 +415,8 @@ pub const Runtime = struct {
     slot_gen: [max_slots_cap]u32 = @splat(0),
     slot_keys: [max_slots_cap]usize = @splat(0),
     mtp_keys: [max_slots_cap]usize = @splat(0),
+    pending_mtp_pairs: [max_slots_cap * 2]struct { trunk_key: usize = 0, mtp_key: usize = 0 } = @splat(.{}),
+    pending_mtp_next: usize = 0,
     bound_mask: [max_slots_cap]u64 = @splat(0),
     last_trunk_slot: ?u8 = null,
     next_req_gen: u32 = 1,
@@ -527,7 +529,12 @@ pub const Runtime = struct {
         const slab_pool_ext = try api.allocExternalSlab(pool_bytes);
         errdefer api.freeExternalSlab(slab_pool_ext);
 
-        const slab_pool_arr = try api.wrapExternalSlab(slab_pool_ext, 0, &.{@intCast(pool_bytes)}, .uint8);
+        const slab_pool_arr = try api.wrapExternalSlab(
+            slab_pool_ext,
+            0,
+            &.{ @intCast(opts.n_slabs), @intCast(opts.geometry.page_bytes) },
+            .uint8,
+        );
         errdefer api.free(slab_pool_arr);
 
         const lut_stride: u32 = @max(@min(opts.n_slabs, @min(opts.max_pages, @as(u32, 32_768))), 64);
@@ -818,7 +825,7 @@ pub const Runtime = struct {
             const arr = try api.wrapExternalSlab(
                 self.slab_pool_ext,
                 0,
-                &.{@intCast(self.slab_pool_ext.len)},
+                &.{ @intCast(self.n_slabs), @intCast(self.geometry.page_bytes) },
                 .uint8,
             );
             return .{ .arr = arr, .owned = true };
@@ -1085,6 +1092,15 @@ pub const Runtime = struct {
         }
         self.flushDeferredSealsForSlot(req_slot, null, null, commit_entry == null);
         const bytes = try self.manager.endRequest(req_slot, commit_entry);
+        const old_trunk_key = self.slot_keys[req_slot];
+        const old_mtp_key = self.mtp_keys[req_slot];
+        for (&self.pending_mtp_pairs) |*p| {
+            if ((old_trunk_key != 0 and p.trunk_key == old_trunk_key) or
+                (old_mtp_key != 0 and p.mtp_key == old_mtp_key))
+            {
+                p.* = .{};
+            }
+        }
         self.slot_active[req_slot] = false;
         self.slot_keys[req_slot] = 0;
         self.mtp_keys[req_slot] = 0;
@@ -1125,6 +1141,14 @@ pub const Runtime = struct {
                 try self.beginRequest(slot, gen, null);
                 self.slot_keys[i] = cache_key;
                 self.mtp_keys[i] = 0;
+                if (cache_key != 0) {
+                    for (&self.pending_mtp_pairs) |*p| {
+                        if (p.trunk_key == cache_key and p.mtp_key != 0) {
+                            self.mtp_keys[i] = p.mtp_key;
+                            break;
+                        }
+                    }
+                }
                 self.last_trunk_slot = slot;
                 return slot;
             }
@@ -1132,15 +1156,28 @@ pub const Runtime = struct {
         return error.NoFreeSlot;
     }
 
-    /// Pairs an MTP head's `KVCache` identity with the active request slot of its trunk `KVCache`.
+    /// Pairs an MTP head's `KVCache` identity with the active (or not-yet-bound) request slot of its trunk `KVCache`.
     pub fn pairMtpKey(self: *Runtime, trunk_cache_key: usize, mtp_cache_key: usize) void {
         if (api.core_mod.dryOn() or trunk_cache_key == 0 or mtp_cache_key == 0) return;
         for (0..self.max_slots) |i| {
             if (self.slot_active[i] and self.slot_keys[i] == trunk_cache_key) {
                 self.mtp_keys[i] = mtp_cache_key;
-                return;
             }
         }
+        var free_idx: ?usize = null;
+        for (&self.pending_mtp_pairs, 0..) |*p, idx| {
+            if (p.trunk_key == trunk_cache_key or p.mtp_key == mtp_cache_key) {
+                p.* = .{ .trunk_key = trunk_cache_key, .mtp_key = mtp_cache_key };
+                return;
+            }
+            if (free_idx == null and p.trunk_key == 0) free_idx = idx;
+        }
+        const dst = free_idx orelse blk: {
+            const idx = self.pending_mtp_next % self.pending_mtp_pairs.len;
+            self.pending_mtp_next +%= 1;
+            break :blk idx;
+        };
+        self.pending_mtp_pairs[dst] = .{ .trunk_key = trunk_cache_key, .mtp_key = mtp_cache_key };
     }
 
     /// Binds an MTP head layer to its paired trunk request slot so MTP never consumes a second slot.
@@ -1148,6 +1185,16 @@ pub const Runtime = struct {
         if (mtp_cache_key != 0) {
             for (0..self.max_slots) |i| {
                 if (self.slot_active[i] and self.mtp_keys[i] == mtp_cache_key) return @intCast(i);
+            }
+            for (self.pending_mtp_pairs) |p| {
+                if (p.mtp_key == mtp_cache_key and p.trunk_key != 0) {
+                    for (0..self.max_slots) |i| {
+                        if (self.slot_active[i] and self.slot_keys[i] == p.trunk_key) {
+                            self.mtp_keys[i] = mtp_cache_key;
+                            return @intCast(i);
+                        }
+                    }
+                }
             }
         }
         if (self.last_trunk_slot) |s| {
@@ -1747,6 +1794,237 @@ pub const Runtime = struct {
         @memcpy(self.manager.pool.slabBytes(slab), tmp);
         try st.tails.append(.{ .page_id = page_id, .slab = slab, .write_seq = 0 });
         return true;
+    }
+
+    /// Snapshots all offloaded pages of `trunk_cache_key`'s active request slot into a sealed
+    /// `e<entry_id>.kvp` + `e<entry_id>.kvi` sidecar in `kvp_dir` (for `DiskTier.adoptSealedKvp`),
+    /// without transitioning out of Direct LUT mode or mutating the live request.
+    /// Returns `false` if no offload slot is bound to `trunk_cache_key` or no pages are present.
+    pub fn snapshotSlotToKvp(
+        self: *Runtime,
+        trunk_cache_key: usize,
+        kvp_dir: []const u8,
+        entry_id: u64,
+        limit_pos: usize,
+        mtp_pos_opt: ?usize,
+        s: api.Stream,
+    ) !bool {
+        if (api.core_mod.dryOn() or trunk_cache_key == 0 or limit_pos == 0) return false;
+        const req_slot: u8 = blk: {
+            for (0..self.max_slots) |i| {
+                if (self.slot_active[i] and self.slot_keys[i] == trunk_cache_key) break :blk @intCast(i);
+            }
+            return false;
+        };
+
+        try api.synchronize(s);
+        if (!self.direct_lut_active) {
+            self.drainReadyDeferredSeals(self.ev_gpu_step.signaledValue());
+        }
+
+        var n_pages: [max_offload_layers]u32 = @splat(0);
+        var max_pages_snap: u32 = 0;
+        for (0..self.offloaded_layers) |l| {
+            const st = &self.layers[req_slot][l];
+            const layout = self.layer_layouts[l];
+            const is_mtp = self.mtp_layer_ord != null and l == self.mtp_layer_ord.?;
+            const layer_tokens: usize = if (is_mtp)
+                (if (mtp_pos_opt) |mp| @min(st.pos, mp) else 0)
+            else
+                @min(st.pos, limit_pos);
+            if (layer_tokens > 0) {
+                const np: u32 = @intCast((layer_tokens + layout.page_tokens - 1) / layout.page_tokens);
+                n_pages[l] = np;
+                max_pages_snap = @max(max_pages_snap, np);
+            }
+        }
+        if (max_pages_snap == 0) return false;
+
+        try @import("../io_util.zig").makeDirPath(io(), kvp_dir);
+        var snap_store = try kv_offload.store.Store.openAtDir(self.gpa, kvp_dir, .{
+            .page_bytes = self.geometry.page_bytes,
+            .layers = self.offloaded_layers,
+            .max_pages = max_pages_snap,
+            .gov = self.gov,
+            .verify_reads = false,
+        });
+        defer snap_store.close();
+
+        const snap_gen: u32 = @truncate(entry_id +% 1);
+        const delta = try snap_store.createDelta(0, if (snap_gen == 0) 1 else snap_gen, null, 0);
+        var sealed = false;
+        errdefer if (!sealed) delta.abandon();
+
+        const page_bytes: usize = self.geometry.page_bytes;
+        const batch_cap: usize = 16;
+        const scratch = try self.gpa.alloc(u8, batch_cap * page_bytes);
+        defer self.gpa.free(scratch);
+        var slices: [batch_cap][]const u8 = undefined;
+        var crcs: [batch_cap]u32 = undefined;
+        var batch_l: [batch_cap]u32 = undefined;
+        var batch_pg: [batch_cap]u32 = undefined;
+        var n_batch: usize = 0;
+
+        for (0..self.offloaded_layers) |l| {
+            const lo: u8 = @intCast(l);
+            const np = n_pages[l];
+            var pg: u32 = 0;
+            while (pg < np) : (pg += 1) {
+                const dst = scratch[n_batch * page_bytes ..][0..page_bytes];
+                if (self.direct_lut_active and pg < self.lut_stride) {
+                    const raw_slab = self.pageLutSlice(req_slot, lo)[pg];
+                    if (raw_slab < 0) return error.PageNotOnDisk;
+                    @memcpy(dst, self.manager.pool.slabBytes(@intCast(raw_slab)));
+                } else {
+                    const h = try self.manager.hydrateBoundary(req_slot, lo, pg, dst);
+                    if (h == .absent) return error.PageNotOnDisk;
+                }
+                slices[n_batch] = dst;
+                batch_l[n_batch] = @intCast(l);
+                batch_pg[n_batch] = pg;
+                n_batch += 1;
+                if (n_batch == batch_cap) {
+                    const wres = try delta.appendPages(slices[0..n_batch], crcs[0..n_batch], true);
+                    if (wres.written != n_batch) return error.IoFailed;
+                    for (0..n_batch) |k| {
+                        delta.commit(batch_l[k], batch_pg[k], wres.first_file_idx + @as(u32, @intCast(k)), crcs[k]);
+                    }
+                    n_batch = 0;
+                }
+            }
+        }
+        if (n_batch > 0) {
+            const wres = try delta.appendPages(slices[0..n_batch], crcs[0..n_batch], true);
+            if (wres.written != n_batch) return error.IoFailed;
+            for (0..n_batch) |k| {
+                delta.commit(batch_l[k], batch_pg[k], wres.first_file_idx + @as(u32, @intCast(k)), crcs[k]);
+            }
+        }
+        _ = try delta.seal(entry_id);
+        sealed = true;
+        delta.destroy();
+        return true;
+    }
+
+    /// Restores a sealed `e<entry_id>.kvp` + `e<entry_id>.kvi` sidecar from `kvp_dir` into a freshly
+    /// bound request slot for `trunk_cache_key` (and optional `mtp_cache_key`).
+    /// - Fast path (Direct LUT fits): parallel `W=16` `preadBatch` straight into `slab_pool` + `page_lut`,
+    ///   staying in Zero-Event Direct LUT mode (`direct_lut_active == true`)!
+    /// - Overflow path (> slab pool): one-shot `transitionFromDirectLut`, attaches `base` zero-copy for
+    ///   on-demand SSD paging, and hydrates partial boundary tails.
+    pub fn restoreSlotFromKvp(
+        self: *Runtime,
+        trunk_cache_key: usize,
+        mtp_cache_key: usize,
+        kvp_dir: []const u8,
+        entry_id: u64,
+        restored_tokens: usize,
+        mtp_restored_tokens: usize,
+        s: api.Stream,
+    ) !u8 {
+        if (api.core_mod.dryOn() or trunk_cache_key == 0 or restored_tokens == 0) return error.InvalidSlot;
+        const base = try kv_offload.store.Store.openBaseAtDir(self.gpa, kvp_dir, entry_id);
+        var base_owned = true;
+        errdefer if (base_owned) base.close();
+        if (base.page_bytes != self.geometry.page_bytes or base.layers != self.offloaded_layers) {
+            return error.InvalidGeometry;
+        }
+
+        var n_pages: [max_offload_layers]u32 = @splat(0);
+        var layer_tokens: [max_offload_layers]usize = @splat(0);
+        var total_pages: usize = 0;
+        var max_page_id: u32 = 0;
+        for (0..self.offloaded_layers) |l| {
+            const layout = self.layer_layouts[l];
+            const is_mtp = self.mtp_layer_ord != null and l == self.mtp_layer_ord.?;
+            const want_tok: usize = if (is_mtp) mtp_restored_tokens else restored_tokens;
+            if (want_tok == 0) continue;
+            const np: u32 = @intCast((want_tok + layout.page_tokens - 1) / layout.page_tokens);
+            var all_present = true;
+            var pg: u32 = 0;
+            while (pg < np) : (pg += 1) {
+                if (base.locate(@intCast(l), pg) == null) {
+                    all_present = false;
+                    break;
+                }
+            }
+            if (!all_present) {
+                if (is_mtp) continue; // MTP can start blind; trunk must be complete
+                return error.PageNotOnDisk;
+            }
+            n_pages[l] = np;
+            layer_tokens[l] = want_tok;
+            total_pages += np;
+            if (np > 0) max_page_id = @max(max_page_id, np - 1);
+        }
+        if (total_pages == 0) return error.PageNotOnDisk;
+
+        const req_slot = try self.bindSlotForKey(trunk_cache_key);
+        errdefer _ = self.endRequest(req_slot, null) catch {};
+        if (mtp_cache_key != 0) self.pairMtpKey(trunk_cache_key, mtp_cache_key);
+
+        if (self.direct_lut_active and self.canKeepDirectLut(total_pages, max_page_id)) {
+            const read_batch_cap: usize = 64;
+            var reqs: [read_batch_cap]kv_offload.io_engine.ReadReq = undefined;
+            var n_req: usize = 0;
+            const keep: u32 = self.keep_unsealed_tails;
+            for (0..self.offloaded_layers) |l| {
+                const lo: u8 = @intCast(l);
+                const np = n_pages[l];
+                if (np == 0) continue;
+                const st = &self.layers[req_slot][l];
+                const lut = self.pageLutSlice(req_slot, lo);
+                var pg: u32 = 0;
+                while (pg < np) : (pg += 1) {
+                    const loc = base.locate(@intCast(l), pg).?;
+                    const slab = try self.manager.allocTail(req_slot, lo, pg);
+                    lut[pg] = @intCast(slab);
+                    if (pg + keep >= np) {
+                        try st.tails.append(.{ .page_id = pg, .slab = slab, .write_seq = 0 });
+                    }
+                    reqs[n_req] = .{
+                        .fd = loc.fd,
+                        .offset = loc.offset,
+                        .dst = self.manager.pool.slabBytes(slab),
+                    };
+                    n_req += 1;
+                    if (n_req == read_batch_cap) {
+                        const r = self.manager.engine.preadBatch(reqs[0..n_req], .p0);
+                        if (r != .ok) return error.IoFailed;
+                        n_req = 0;
+                    }
+                }
+                st.direct_unsealed_hi = np;
+                st.pos = layer_tokens[l];
+                st.dense_retired = true;
+            }
+            if (n_req > 0) {
+                const r = self.manager.engine.preadBatch(reqs[0..n_req], .p0);
+                if (r != .ok) return error.IoFailed;
+            }
+            base.close();
+            base_owned = false;
+            return req_slot;
+        }
+
+        // Overflow path: transition to Split-CB SSD offload and attach `base` zero-copy.
+        try self.transitionFromDirectLut(s);
+        try self.manager.attachExternalBase(req_slot, base, base.max_pages);
+        base_owned = false;
+        for (0..self.offloaded_layers) |l| {
+            const lo: u8 = @intCast(l);
+            const tok = layer_tokens[l];
+            if (tok == 0) continue;
+            const layout = self.layer_layouts[l];
+            const st = &self.layers[req_slot][l];
+            st.pos = tok;
+            st.dense_retired = true;
+            if (tok % layout.page_tokens != 0) {
+                const partial_pg: u32 = @intCast(tok / layout.page_tokens);
+                _ = try self.hydrateBoundaryTail(req_slot, lo, partial_pg);
+            }
+        }
+        return req_slot;
     }
 
     // ── Encode-Ahead GPU <-> CPU Window Resolution ───────────────────────────────────────────────

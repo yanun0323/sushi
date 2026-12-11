@@ -1520,7 +1520,7 @@ fn qwen4OffloadBindSlot(
     const warmup_skip_cap: usize = 256;
     if (acc.end_rows > 0 and acc.end_rows <= warmup_skip_cap) return null;
     const req_slot = if (layer == cfg.num_hidden_layers)
-        try rt.bindSlotForMtp(@intFromPtr(cache))
+        try rt.bindSlotForMtp(if (self.arch_state.qwen4.mtp_owner) |o| @intFromPtr(&o.cache) else @intFromPtr(cache))
     else
         try rt.bindSlotForKey(@intFromPtr(cache));
     acc.bindOffload(@ptrCast(rt), &qwen4_offload_vtable, req_slot, layer_ord);
@@ -2008,10 +2008,21 @@ fn qwen4OffloadDispatchBatched(
         } else {
             var dv = try sc.cache.denseView(layer, self.s);
             defer dv.deinit();
-            var o_i = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(o_i);
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o_i, q_i, dv.k, dv.v, attn_scale, if (seq_len > 1) "causal" else "", none_mask, .{ .ctx = null }, false, self.s));
-            parts[i] = o_i;
+            if (seq_len > 1) {
+                if (try splitCausalSdpa(self.s, q_i, dv.k, dv.v, attn_scale)) |split_out| {
+                    parts[i] = split_out;
+                } else {
+                    var o_i = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(o_i);
+                    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o_i, q_i, dv.k, dv.v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_i, dv.k), self.s));
+                    parts[i] = o_i;
+                }
+            } else {
+                var o_i = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(o_i);
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o_i, q_i, dv.k, dv.v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
+                parts[i] = o_i;
+            }
             rt.commitAppend(bind.req_slot, bind.layer_ord, pos_after[i] - @as(usize, @intCast(seq_len)), @intCast(seq_len), 0);
         }
     }

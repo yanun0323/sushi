@@ -136,6 +136,9 @@ pub const DiskTier = struct {
     /// commit with no KV rows persists its points over its tokens. Elsewhere such a commit persists nothing (GLM's
     /// points hold only its KDA state; its rows persist through its own record).
     points_hold_state: bool = false,
+    /// True when the model's offloaded KV lives in per-entry `.kvp` sidecars (`e<id>.kvp` + `.kvi`):
+    /// skips RAM-tier KV-less snapshots and requires `e.kvp_bytes > 0` before hybrid restore matches.
+    kvp_required: bool = false,
     /// Bytes this commit's checkpoint files may take: nonzero only while one conversation alone outgrows
     /// the tier, when the oldest points go first (`ssmTargetPositions`). Set by each commit.
     ssm_budget: u64 = 0,

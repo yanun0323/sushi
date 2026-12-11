@@ -225,6 +225,22 @@ pub const Manager = struct {
         s.closing = false;
     }
 
+    /// Attaches an externally opened sealed `store.Base` (e.g. from `DiskTier`'s `<root>/kvp/` sidecar)
+    /// to an already-active `req_slot` so large prefix restores page directly from SSD with zero copy.
+    /// Takes ownership of `base` (closed on `endRequest`).
+    pub fn attachExternalBase(self: *Manager, req_slot: u8, base: *store.Base, base_limit: u32) Error!void {
+        if (req_slot >= self.slots.len) return error.InvalidSlot;
+        const io_ = io();
+        self.mu.lockUncancelable(io_);
+        defer self.mu.unlock(io_);
+        const s = &self.slots[req_slot];
+        if (!s.active or s.closing) return error.SlotInactive;
+        const d = s.delta orelse return error.SlotInactive;
+        if (d.base) |old| old.close();
+        d.base = base;
+        d.base_limit = base_limit;
+    }
+
     /// Ends the request. With `commit_entry` its delta is flushed (what is still dirty, forced) and promoted by
     /// `rename()` to sealed entry `e<id>` (returns the bytes the entry occupies); without, the live file is deleted
     /// (returns 0). Tail frames the caller wants persisted must be `sealTail`ed first. Pool pages are dropped.

@@ -2272,7 +2272,7 @@ test "step5 attn slab: layout-driven pack + sparse attention over remapped slab 
         const slab = try api.allocExternalSlab(n_slabs * layout.page_bytes);
         defer api.freeExternalSlab(slab);
         @memset(slab.bytes(), 0xA5);
-        const slab_arr = try api.wrapExternalSlab(slab, 0, &.{@intCast(n_slabs * layout.page_bytes)}, .uint8);
+        const slab_arr = try api.wrapExternalSlab(slab, 0, &.{ @intCast(n_slabs), @intCast(layout.page_bytes) }, .uint8);
         defer api.free(slab_arr);
 
         // Fill through `appendKvSlab` in chunks that straddle pages: [0,203) | single tokens 203..219 | [219,512).

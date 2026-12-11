@@ -2126,3 +2126,270 @@ test "qwen4 offload: Zero-Event GPU-Direct page_lut achieves 0.0 parity across B
         try testing.expect(rt.isDirectLutActive());
     }
 }
+
+test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix snapshot/restore (Direct LUT & Overflow Two-FD SSD)" {
+    try api.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const hq: c_int = 16;
+    const hkv: c_int = 2;
+    const hd: c_int = 256;
+    const ratio: c_int = 4;
+    const prefix_len: usize = 160; // 20 pages/layer (40 pages across 2 layers)
+    const cont_len: usize = 64; // +8 pages/layer -> total 224 tokens (28 pages/layer)
+    const total_len: usize = prefix_len + cont_len;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const kv_cfg = KVQuantConfig.affine(8);
+    const layout = try SlabLayout.init(@intCast(hkv), @intCast(hd), 8, @intCast(ratio));
+
+    var prng = std.Random.DefaultPrng.init(0xC0DE_4F14);
+    const rnd = prng.random();
+    const k_all = try makeBf16Tensor(rnd, &.{ 1, hkv, @intCast(total_len), hd });
+    defer _ = mlx.mlx_array_free(k_all);
+    const v_all = try makeBf16Tensor(rnd, &.{ 1, hkv, @intCast(total_len), hd });
+    defer _ = mlx.mlx_array_free(v_all);
+    const q = try makeBf16Tensor(rnd, &.{ 1, hq, 1, hd });
+    defer _ = mlx.mlx_array_free(q);
+
+    // Reference all-RAM KVCache across all 224 tokens.
+    var ref_cache = try kv_cache.KVCache.initWithConfig(testing.allocator, 1, kv_cfg);
+    defer ref_cache.deinit();
+    ref_cache.bound(total_len);
+    var ref_view = try ref_cache.updatePacked(0, k_all, v_all, s, 0);
+    defer ref_view.deinit();
+
+    // Attend to a mix of early restored blocks (0..39) and newly appended blocks (40..55).
+    var blk_ids: [16]i32 = .{ 0, 2, 5, 11, 17, 23, 29, 35, 39, 40, 42, 45, 48, 51, 53, 55 };
+    const blk_arr = try mlx.newData(&blk_ids, &.{ 1, 1, 16 }, .int32);
+    defer _ = mlx.mlx_array_free(blk_arr);
+
+    const saved_nax = qwen4_qsa_gather.qsa_nax_override;
+    const saved_tiled = qwen4_qsa_gather.qsa_tiled_gather_override;
+    qwen4_qsa_gather.qsa_nax_override = false;
+    qwen4_qsa_gather.qsa_tiled_gather_override = false;
+    defer {
+        qwen4_qsa_gather.qsa_nax_override = saved_nax;
+        qwen4_qsa_gather.qsa_tiled_gather_override = saved_tiled;
+    }
+    const ref_out = (try qwen4_qsa_gather.gatherQsa256Packed(s, q, &ref_view, scale, blk_arr, ratio)) orelse return error.TestUnexpectedResult;
+    defer _ = mlx.mlx_array_free(ref_out);
+
+    // Subtest A: `mc=4` concurrent `pairMtpKey` BEFORE `bindSlotForKey` resolves each MTP key
+    // to its exact paired trunk slot with zero cross-slot collision (even out of order!).
+    {
+        const rt_mc4 = try qwen4_offload.Runtime.create(testing.allocator, .{
+            .hkv = @intCast(hkv),
+            .head_dim = @intCast(hd),
+            .ratio = @intCast(ratio),
+            .trunk_kv = kv_cfg,
+            .offloaded_layers = 2,
+            .mtp_layer_ord = 1,
+            .geometry = .{
+                .page_bytes = layout.page_bytes,
+                .page_tokens = @intCast(layout.page_tokens),
+                .offloaded_layers = 2,
+                .pinned_tail_slabs_per_layer = 2,
+                .max_unique_pages_per_window = 32,
+                .max_pinned_windows = 1,
+            },
+            .n_slabs = 256,
+            .max_slots = 4,
+            .dir = dir,
+            .lru_headroom_slabs = 8,
+            .keep_unsealed_tails = 2,
+            .entries_per_window = 256,
+            .max_tail_rows_per_window = 16,
+            .prefill_entries = 1024,
+            .prefill_max_tiles = 16,
+        });
+        defer rt_mc4.destroy();
+
+        const trunk_keys = [_]usize{ 0xA001, 0xA002, 0xA003, 0xA004 };
+        const mtp_keys = [_]usize{ 0xB001, 0xB002, 0xB003, 0xB004 };
+        // Pair all 4 requests during `reserveFor` BEFORE any slot has bound its trunk!
+        for (0..4) |i| rt_mc4.pairMtpKey(trunk_keys[i], mtp_keys[i]);
+
+        // Bind trunks in shuffled order (2, 0, 3, 1), then verify each MTP key lands on its exact trunk slot!
+        const order = [_]usize{ 2, 0, 3, 1 };
+        var assigned: [4]u8 = undefined;
+        for (order) |i| assigned[i] = try rt_mc4.bindSlotForKey(trunk_keys[i]);
+        for (0..4) |i| {
+            const mtp_slot = try rt_mc4.bindSlotForMtp(mtp_keys[i]);
+            try testing.expectEqual(assigned[i], mtp_slot);
+        }
+        // Release all 4 slots cleanly.
+        for (0..4) |i| _ = try rt_mc4.endRequest(assigned[i], null);
+    }
+
+    // Subtest B: Direct LUT Fast Path `.kvp` snapshot -> restore (stays Direct LUT!) -> continue decode -> 0.0 diff!
+    const kvp_dir = try std.fs.path.join(testing.allocator, &.{ dir, "kvp_prefix_test" });
+    defer testing.allocator.free(kvp_dir);
+    try tmp.dir.createDirPath(testing.io, "kvp_prefix_test");
+    const entry_id: u64 = 77;
+
+    {
+        const rt_fast = try qwen4_offload.Runtime.create(testing.allocator, .{
+            .hkv = @intCast(hkv),
+            .head_dim = @intCast(hd),
+            .ratio = @intCast(ratio),
+            .trunk_kv = kv_cfg,
+            .offloaded_layers = 2,
+            .mtp_layer_ord = 1,
+            .geometry = .{
+                .page_bytes = layout.page_bytes,
+                .page_tokens = @intCast(layout.page_tokens),
+                .offloaded_layers = 2,
+                .pinned_tail_slabs_per_layer = 2,
+                .max_unique_pages_per_window = 32,
+                .max_pinned_windows = 1,
+            },
+            .n_slabs = 128, // Plenty of slabs for 40 prefix pages + 16 continuation pages in Direct LUT!
+            .max_slots = 1,
+            .dir = dir,
+            .lru_headroom_slabs = 8,
+            .keep_unsealed_tails = 2,
+            .entries_per_window = 256,
+            .max_tail_rows_per_window = 16,
+            .prefill_entries = 1024,
+            .prefill_max_tiles = 16,
+        });
+        defer rt_fast.destroy();
+        try testing.expect(rt_fast.isDirectLutActive());
+
+        // Turn 1 (cold): append prefix (0..160) into layers 0 & 1 and snapshot to e77.kvp + e77.kvi.
+        const slot1 = try rt_fast.bindSlotForKey(0x1111);
+        rt_fast.pairMtpKey(0x1111, 0x2222);
+        var k_pref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_pref);
+        var v_pref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_pref);
+        try mlx.check(mlx.mlx_slice(&k_pref, k_all, &.{ 0, 0, 0, 0 }, 4, &.{ 1, hkv, @intCast(prefix_len), hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+        try mlx.check(mlx.mlx_slice(&v_pref, v_all, &.{ 0, 0, 0, 0 }, 4, &.{ 1, hkv, @intCast(prefix_len), hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+        for (0..2) |lo| {
+            const prep = try rt_fast.prepareTailBlocks(slot1, @intCast(lo), 0, prefix_len, s);
+            const tp = try api.newData(prep.phys[0..prep.n_blks].ptr, &.{@intCast(prep.n_blks)}, .int32);
+            defer api.free(tp);
+            try qwen4_qsa_gather.appendKvSlab(s, layout.metaHeader(0, @intCast(rt_fast.n_slabs)), layout.bits, @intCast(layout.ratio), rt_fast.slab_pool_arr, tp, k_pref, v_pref, 0, @intCast(prep.first_blk));
+            rt_fast.commitAppend(slot1, @intCast(lo), 0, prefix_len, 0);
+        }
+        try testing.expect(rt_fast.isDirectLutActive());
+        const wrote = try rt_fast.snapshotSlotToKvp(0x1111, kvp_dir, entry_id, prefix_len, prefix_len, s);
+        try testing.expect(wrote);
+        try testing.expect(rt_fast.isDirectLutActive()); // Snapshot never broke Direct LUT!
+        _ = try rt_fast.endRequest(slot1, null);
+
+        // Turn 2 (warm Direct LUT restore): restore e77.kvp straight into slab_pool, staying in Direct LUT!
+        const slot2 = try rt_fast.restoreSlotFromKvp(0x3333, 0x4444, kvp_dir, entry_id, prefix_len, prefix_len, s);
+        try testing.expect(rt_fast.isDirectLutActive());
+        try testing.expectEqual(prefix_len, rt_fast.layerState(slot2, 0).pos);
+        try testing.expectEqual(prefix_len, rt_fast.layerState(slot2, 1).pos);
+        const preads_after_restore = rt_fast.stats().preads;
+        try testing.expect(preads_after_restore > 0);
+
+        // Append continuation tokens (160..224) on top of restored prefix!
+        var k_cont = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_cont);
+        var v_cont = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_cont);
+        try mlx.check(mlx.mlx_slice(&k_cont, k_all, &.{ 0, 0, @intCast(prefix_len), 0 }, 4, &.{ 1, hkv, @intCast(total_len), hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+        try mlx.check(mlx.mlx_slice(&v_cont, v_all, &.{ 0, 0, @intCast(prefix_len), 0 }, 4, &.{ 1, hkv, @intCast(total_len), hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+        const prep_c = try rt_fast.prepareTailBlocks(slot2, 0, prefix_len, cont_len, s);
+        const tp_c = try api.newData(prep_c.phys[0..prep_c.n_blks].ptr, &.{@intCast(prep_c.n_blks)}, .int32);
+        defer api.free(tp_c);
+        try qwen4_qsa_gather.appendKvSlab(s, layout.metaHeader(prefix_len, @intCast(rt_fast.n_slabs)), layout.bits, @intCast(layout.ratio), rt_fast.slab_pool_arr, tp_c, k_cont, v_cont, @intCast(prefix_len), @intCast(prep_c.first_blk));
+        rt_fast.commitAppend(slot2, 0, prefix_len, cont_len, 0);
+
+        const lut_view = try rt_fast.pageLutForDispatch(slot2, 0);
+        defer lut_view.deinit();
+        var remap = try qwen4_qsa_gather.remapSlabLut(s, blk_arr, lut_view.arr, @intCast(total_len), ratio, layout.blocks_per_slab, rt_fast.lut_stride, false);
+        defer remap.deinit();
+        const got_fast = (try qwen4_qsa_gather.gatherQsa256Slab(s, q, rt_fast.slab_pool_arr, scale, remap.phys, remap.tail, layout.metaHeader(total_len, @intCast(rt_fast.n_slabs)), layout.bits, ratio)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got_fast);
+        try testing.expectEqual(@as(f32, 0.0), try maxAbsDiffBf16(got_fast, ref_out));
+        try testing.expectEqual(preads_after_restore, rt_fast.stats().preads);
+        try testing.expectEqual(@as(u64, 0), rt_fast.stats().worker_errors);
+        _ = try rt_fast.endRequest(slot2, null);
+    }
+
+    // Subtest C: Overflow Two-FD SSD Path `.kvp` restore (`n_slabs = 44`, 40 prefix pages > `n_slabs - margin`)
+    // seamlessly transitions out of Direct LUT, attaches `base` zero-copy, continues decode, and hits 0.0 parity!
+    {
+        const rt_ovf = try qwen4_offload.Runtime.create(testing.allocator, .{
+            .hkv = @intCast(hkv),
+            .head_dim = @intCast(hd),
+            .ratio = @intCast(ratio),
+            .trunk_kv = kv_cfg,
+            .offloaded_layers = 2,
+            .mtp_layer_ord = 1,
+            .geometry = .{
+                .page_bytes = layout.page_bytes,
+                .page_tokens = @intCast(layout.page_tokens),
+                .offloaded_layers = 2,
+                .pinned_tail_slabs_per_layer = 2,
+                .max_unique_pages_per_window = 16,
+                .max_pinned_windows = 1,
+            },
+            .n_slabs = 32, // 28 prefix pages across 2 layers exceeds resident cap -> forces zero-copy Two-FD base!
+            .max_slots = 1,
+            .dir = dir,
+            .lru_headroom_slabs = 4,
+            .keep_unsealed_tails = 2,
+            .entries_per_window = 256,
+            .max_tail_rows_per_window = 16,
+            .prefill_entries = 1024,
+            .prefill_max_tiles = 16,
+        });
+        defer rt_ovf.destroy();
+
+        const slot_o = try rt_ovf.restoreSlotFromKvp(0x5555, 0x6666, kvp_dir, entry_id, prefix_len, prefix_len, s);
+        try testing.expect(!rt_ovf.isDirectLutActive());
+        try testing.expectEqual(prefix_len, rt_ovf.layerState(slot_o, 0).pos);
+
+        // Append continuation tokens (160..224) into delta while prefix pages live on read-only base FD!
+        var k_cont = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_cont);
+        var v_cont = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_cont);
+        try mlx.check(mlx.mlx_slice(&k_cont, k_all, &.{ 0, 0, @intCast(prefix_len), 0 }, 4, &.{ 1, hkv, @intCast(total_len), hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+        try mlx.check(mlx.mlx_slice(&v_cont, v_all, &.{ 0, 0, @intCast(prefix_len), 0 }, 4, &.{ 1, hkv, @intCast(total_len), hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+        const prep_o = try rt_ovf.prepareTailBlocks(slot_o, 0, prefix_len, cont_len, s);
+        const tp_o = try api.newData(prep_o.phys[0..prep_o.n_blks].ptr, &.{@intCast(prep_o.n_blks)}, .int32);
+        defer api.free(tp_o);
+        try qwen4_qsa_gather.appendKvSlab(s, layout.metaHeader(prefix_len, @intCast(rt_ovf.n_slabs)), layout.bits, @intCast(layout.ratio), rt_ovf.slab_pool_arr, tp_o, k_cont, v_cont, @intCast(prefix_len), @intCast(prep_o.first_blk));
+        const seq_a = try rt_ovf.signalAppendFence();
+        rt_ovf.commitAppendFenced(slot_o, 0, prefix_len, cont_len, seq_a);
+
+        // Attend across BOTH read-only base SSD pages (blocks 0..39) and new delta pages (blocks 40..55)!
+        var rw = try rt_ovf.scheduleResolve(&.{.{
+            .req_slot = slot_o,
+            .layer_ord = 0,
+            .kind = .rows,
+            .rows = 1,
+            .cols = 16,
+            .logical_kL = @intCast(total_len),
+            .blocks_arr = blk_arr,
+            .is_prefill = false,
+        }});
+        defer rw.deinit();
+        try rt_ovf.waitReady(rw.seq);
+        const got_ovf = (try qwen4_qsa_gather.gatherQsa256Slab(s, q, rt_ovf.slab_pool_arr, scale, rw.phys_arrs[0], rw.tail_arrs[0], layout.metaHeader(total_len, @intCast(rt_ovf.n_slabs)), layout.bits, ratio)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got_ovf);
+        try testing.expectEqual(@as(f32, 0.0), try maxAbsDiffBf16(got_ovf, ref_out));
+
+        const st_o = rt_ovf.stats();
+        try testing.expect(st_o.preads > 0);
+        try testing.expectEqual(@as(u64, 0), st_o.worker_errors);
+        try rt_ovf.manager.pool.verify();
+        _ = try rt_ovf.endRequest(slot_o, null);
+    }
+}

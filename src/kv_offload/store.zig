@@ -413,6 +413,31 @@ pub const Store = struct {
         };
     }
 
+    /// Opens an already-created `kvp/` directory directly (e.g. `DiskTier.kvpDirPath`), without appending another `kvp/`.
+    pub fn openAtDir(gpa: std.mem.Allocator, kvp_dir: []const u8, opts: Options) Error!Store {
+        if (opts.page_bytes < 4096 or opts.page_bytes % 4096 != 0 or opts.layers == 0 or opts.max_pages == 0) return error.InvalidArgument;
+        _ = std.math.mul(u64, opts.layers, opts.max_pages) catch return error.InvalidArgument;
+        var dirz: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (kvp_dir.len >= dirz.len) return error.NameTooLong;
+        @memcpy(dirz[0..kvp_dir.len], kvp_dir);
+        dirz[kvp_dir.len] = 0;
+        const fd = c.open(&dirz, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0));
+        if (fd < 0) return switch (errnoOf(fd)) {
+            .NOENT => error.NotFound,
+            .LOOP => error.SymlinkRejected,
+            else => error.DirInvalid,
+        };
+        return .{
+            .gpa = gpa,
+            .dir_fd = fd,
+            .page_bytes = opts.page_bytes,
+            .layers = opts.layers,
+            .max_pages = opts.max_pages,
+            .gov = opts.gov orelse governor_mod.global(),
+            .verify_reads = opts.verify_reads,
+        };
+    }
+
     pub fn close(self: *Store) void {
         if (self.dir_fd >= 0) _ = c.close(self.dir_fd);
         self.dir_fd = -1;
@@ -563,6 +588,93 @@ pub const Store = struct {
     /// Deletes sealed entry `<id>` (both files). Idempotent.
     pub fn deleteEntry(self: *Store, entry_id: u64) void {
         unlinkEntry(self.dir_fd, entry_id);
+    }
+
+    /// Opens sealed entry `<entry_id>` directly from `kvp_dir` using the entry's own header geometry
+    /// (`page_bytes`, `layers`, `max_pages`) without requiring a matching `Store` instance.
+    pub fn openBaseAtDir(gpa: std.mem.Allocator, kvp_dir: []const u8, entry_id: u64) Error!*Base {
+        var dirz: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (kvp_dir.len >= dirz.len) return error.NameTooLong;
+        @memcpy(dirz[0..kvp_dir.len], kvp_dir);
+        dirz[kvp_dir.len] = 0;
+        const dir_fd = c.open(&dirz, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0));
+        if (dir_fd < 0) return switch (errnoOf(dir_fd)) {
+            .NOENT => error.NotFound,
+            .LOOP => error.SymlinkRejected,
+            else => error.DirInvalid,
+        };
+        defer _ = c.close(dir_fd);
+        return openBaseAtDirFd(gpa, dir_fd, entry_id, 0);
+    }
+
+    fn openBaseAtDirFd(gpa: std.mem.Allocator, dir_fd: c_int, entry_id: u64, depth: usize) Error!*Base {
+        if (depth >= 8) return error.BadVersion;
+        var nb: NameBuf = undefined;
+        const kvp_name = try nameZ(&nb, "e{d}.kvp", .{entry_id});
+        const fd = try openAtNoFollow(dir_fd, kvp_name, .{ .ACCMODE = .RDONLY });
+        var fd_owned = true;
+        errdefer if (fd_owned) {
+            _ = c.close(fd);
+        };
+        var hb: [header_bytes]u8 = undefined;
+        if (!preadAll(fd, &hb, 0)) return error.Truncated;
+        const hdr = try KvpHeader.decode(&hb);
+        if (!hdr.sealed) return error.BadMagic;
+        if (hdr.page_bytes < 4096 or hdr.page_bytes % 4096 != 0) return error.BadPageBytes;
+        const total = header_bytes + @as(u64, hdr.file_pages) * hdr.page_bytes + footer_bytes;
+        if ((fileLen(fd) orelse return error.IoFailed) != total) return error.Truncated;
+        var foot: [footer_bytes]u8 = undefined;
+        if (!preadAll(fd, &foot, total - footer_bytes)) return error.Truncated;
+        if (!std.mem.eql(u8, foot[0..8], &foot_magic)) return error.BadMagic;
+        if (rd32(foot[8..]) != hdr.file_pages or rd64(foot[16..]) != total) return error.BadChecksum;
+        if (rd32(foot[28..]) != crc32c(foot[0..28])) return error.BadChecksum;
+        const footer_kvi_crc = rd32(foot[24..]);
+
+        const kvi_name = try nameZ(&nb, "e{d}.kvi", .{entry_id});
+        const ifd = try openAtNoFollow(dir_fd, kvi_name, .{ .ACCMODE = .RDONLY });
+        defer _ = c.close(ifd);
+        const ilen = fileLen(ifd) orelse return error.IoFailed;
+        const idx_len = @as(usize, hdr.layers) * @as(usize, hdr.max_pages);
+        const idx_bytes = idx_len * 4;
+        const want = kvi_header_bytes + idx_bytes + @as(usize, hdr.file_pages) * 4 + 4;
+        if (ilen != want) return error.Truncated;
+        const kbuf = try gpa.alloc(u8, want);
+        defer gpa.free(kbuf);
+        if (!preadAll(ifd, kbuf, 0)) return error.Truncated;
+        const tail_crc = rd32(kbuf[want - 4 ..]);
+        if (tail_crc != crc32c(kbuf[0 .. want - 4]) or tail_crc != footer_kvi_crc) return error.BadChecksum;
+        if (!std.mem.eql(u8, kbuf[0..8], &kvi_magic)) return error.BadMagic;
+        if (rd32(kbuf[8..]) != format_version) return error.BadVersion;
+        if (rd32(kbuf[12..]) != hdr.page_bytes or rd32(kbuf[16..]) != hdr.layers or rd32(kbuf[20..]) != hdr.max_pages or
+            rd64(kbuf[24..]) != hdr.base_entry_id or rd32(kbuf[32..]) != hdr.base_pages or rd32(kbuf[36..]) != hdr.file_pages) return error.BadChecksum;
+
+        const b = try gpa.create(Base);
+        errdefer gpa.destroy(b);
+        const index = try gpa.alloc(u32, idx_len);
+        errdefer gpa.free(index);
+        const crcs = try gpa.alloc(u32, hdr.file_pages);
+        errdefer gpa.free(crcs);
+        for (index, 0..) |*v, i| v.* = rd32(kbuf[kvi_header_bytes + i * 4 ..]);
+        for (crcs, 0..) |*v, i| v.* = rd32(kbuf[kvi_header_bytes + idx_bytes + i * 4 ..]);
+        for (index) |v| if (v > hdr.file_pages) return error.BadChecksum;
+        var parent: ?*Base = null;
+        if (hdr.base_entry_id != 0) parent = try openBaseAtDirFd(gpa, dir_fd, hdr.base_entry_id, depth + 1);
+        b.* = .{
+            .gpa = gpa,
+            .fd = fd,
+            .entry_id = entry_id,
+            .page_bytes = hdr.page_bytes,
+            .layers = hdr.layers,
+            .max_pages = hdr.max_pages,
+            .base_entry_id = hdr.base_entry_id,
+            .base_pages = hdr.base_pages,
+            .file_pages = hdr.file_pages,
+            .index = index,
+            .page_crc = crcs,
+            .parent = parent,
+        };
+        fd_owned = false;
+        return b;
     }
 
     /// Bytes `e<id>.kvp` + `e<id>.kvi` occupy, for the disk tier's on-volume accounting; null if absent.

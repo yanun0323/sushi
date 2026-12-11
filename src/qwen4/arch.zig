@@ -678,6 +678,7 @@ pub const prefix_traits: PrefixTypes = traits.make(
         .capture_checkpoint = prefix.captureCheckpoint,
         .bind_rows = prefix.bindRows,
         .disk_layout_key = prefix.diskLayoutKey,
+        .set_disk_grown_spec = prefix.setDiskGrownSpec,
         .adopt_spec_head = prefix.adoptSpecHead,
         .head_digest = prefix.headDigest,
     },

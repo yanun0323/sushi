@@ -201,10 +201,23 @@ pub fn bestHybridMatchEntries(
     limit: u32,
     media: MediaLimits,
 ) ?HybridMatch {
+    return bestHybridMatchEntriesOpt(entries, prompt_ids, has_tools, quant, limit, media, false);
+}
+
+fn bestHybridMatchEntriesOpt(
+    entries: []const IndexEntry,
+    prompt_ids: []const u32,
+    has_tools: bool,
+    quant: kv_quant.KVQuantConfig,
+    limit: u32,
+    media: MediaLimits,
+    kvp_required: bool,
+) ?HybridMatch {
     _ = has_tools;
     var best: ?HybridMatch = null;
     for (entries, 0..) |*e, i| {
         if (e.poisoned) continue; // a failed write killed it: this is a MISS
+        if (kvp_required and e.kvp_bytes == 0) continue; // offloaded KV sidecar not adopted yet
         if (!std.meta.eql(e.quant, quant)) continue;
         const cap = media.at(e) orelse continue;
         const shared = commonPrefixLen(e.tokens, prompt_ids);
@@ -1718,7 +1731,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
         }
 
         pub fn bestHybridMatch(self: *const DiskTier, prompt_ids: []const u32, has_tools: bool, quant: kv_quant.KVQuantConfig, limit: u32, media: MediaLimits) ?HybridMatch {
-            return bestHybridMatchEntries(self.entries.items, prompt_ids, has_tools, quant, limit, media);
+            return bestHybridMatchEntriesOpt(self.entries.items, prompt_ids, has_tools, quant, limit, media, self.kvp_required);
         }
 
         pub fn bestRingMatch(self: *const DiskTier, prompt_ids: []const u32, has_tools: bool, quant: kv_quant.KVQuantConfig, limit: u32, window: u32, media: MediaLimits) ?RingMatch {

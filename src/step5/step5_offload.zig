@@ -304,7 +304,12 @@ pub const Runtime = struct {
         const slab_pool_ext = try api.allocExternalSlab(pool_bytes);
         errdefer api.freeExternalSlab(slab_pool_ext);
 
-        const slab_pool_arr = try api.wrapExternalSlab(slab_pool_ext, 0, &.{@intCast(pool_bytes)}, .uint8);
+        const slab_pool_arr = try api.wrapExternalSlab(
+            slab_pool_ext,
+            0,
+            &.{ @intCast(opts.n_slabs), @intCast(opts.geometry.page_bytes) },
+            .uint8,
+        );
         errdefer api.free(slab_pool_arr);
 
         const phys_total_elems: usize = W_INFLIGHT * @as(usize, entries_per_window);

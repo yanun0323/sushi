@@ -252,7 +252,8 @@ pub fn reserveFor(
         });
     }
     if (offload_rt) |rt| if (mtp_live) |mlv| {
-        rt.pairMtpKey(@intFromPtr(cache), @intFromPtr(mlv.cache));
+        const mtp_key = if (xfm.arch_state.qwen4.mtp_owner) |o| @intFromPtr(&o.cache) else @intFromPtr(mlv.cache);
+        rt.pairMtpKey(@intFromPtr(cache), mtp_key);
     };
 
     const dk: usize = cfg.linear_key_head_dim;
