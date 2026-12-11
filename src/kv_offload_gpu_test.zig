@@ -562,7 +562,7 @@ test "kv_offload GPU: injected-error discardOpenPass abort/poison unblocks flyin
     const Noop = struct {
         fn release(_: ?*anyopaque) callconv(.c) void {}
     };
-    const m_arr = try api.wrapMapped(mapped.ptr, &.{4}, .float32, null, Noop.release);
+    const m_arr = core.handle(try core.wrapMappedFillable(mapped.ptr, .float32, &.{4}, null, Noop.release));
     defer api.free(m_arr);
     fill_marks.add(@intFromPtr(mapped.ptr), mapped.len);
     defer fill_marks.remove(@intFromPtr(mapped.ptr));

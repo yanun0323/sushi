@@ -113,6 +113,7 @@ pub const Manager = struct {
     miss_crc: []u32,
     miss_slab: []SlabId,
     miss_used: []bool,
+    miss_indices: []u32,
     flush_errors: std.atomic.Value(u64) = .init(0),
 
     fn io() std.Io {
@@ -155,6 +156,8 @@ pub const Manager = struct {
         errdefer gpa.free(miss_slab);
         const miss_used = try gpa.alloc(bool, max_fetch);
         errdefer gpa.free(miss_used);
+        const miss_indices = try gpa.alloc(u32, max_fetch);
+        errdefer gpa.free(miss_indices);
         @memset(miss_used, false);
         self.* = .{
             .gpa = gpa,
@@ -170,6 +173,7 @@ pub const Manager = struct {
             .miss_crc = crcs,
             .miss_slab = miss_slab,
             .miss_used = miss_used,
+            .miss_indices = miss_indices,
         };
         // `self.pool` is final now: the ring keeps a pointer to it.
         self.ring = try window.Ring.init(gpa, &self.pool, .{ .pins_per_window = max_fetch, .phys_per_window = max_fetch });
@@ -195,6 +199,7 @@ pub const Manager = struct {
         gpa.free(self.miss_crc);
         gpa.free(self.miss_slab);
         gpa.free(self.miss_used);
+        gpa.free(self.miss_indices);
         gpa.destroy(self);
     }
 
@@ -607,51 +612,65 @@ pub const Manager = struct {
     fn fetchImpl(self: *Manager, req_slot: u8, layer: u8, pages: []const u32, phys_out: []SlabId, win: ?*window.Slot, promote: bool, committed_count: usize) Error!FetchResult {
         std.debug.assert(phys_out.len >= pages.len);
         if (pages.len > self.reqs.len) return error.TooManyMisses;
+        if (win) |w| {
+            if (@as(usize, w.n_pins) + pages.len > w.pins.len) return error.TooManyPins;
+            if (@as(usize, w.n_phys) + pages.len > w.phys.len) return error.TooManyPhys;
+        }
         const gen = try self.beginRead(req_slot);
         defer self.endRead();
+        if (pages.len == 0) return .{};
+
+        // Zero-miss fast path: single `pool.mu` hold, NO `fetch_mu`, NO `store` lock, bulk window copy.
+        if (committed_count >= pages.len and self.pool.tryAcquireBatchResident(req_slot, gen, layer, pages, phys_out, promote)) {
+            if (win) |w| {
+                @memcpy(w.pins[w.n_pins..][0..pages.len], phys_out[0..pages.len]);
+                @memcpy(w.phys[w.n_phys..][0..pages.len], phys_out[0..pages.len]);
+                w.n_pins += @intCast(pages.len);
+                w.n_phys += @intCast(pages.len);
+            }
+            return .{ .hits = @intCast(pages.len), .misses = 0 };
+        }
+
         const io_ = io();
         self.fetch_mu.lockUncancelable(io_);
         defer self.fetch_mu.unlock(io_);
-        var res: FetchResult = .{};
-        var n_miss: usize = 0;
-        var n_filling_hits: usize = 0;
-        var acquired: usize = 0;
-        for (pages, 0..) |page, idx| {
-            const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = gen, .page_id = page };
-            const a = (if (!promote)
-                self.pool.acquireNoPromote(key)
-            else if (idx < committed_count)
-                self.pool.acquire(key)
-            else
-                self.pool.acquireSpeculative(key)) catch |e| {
-                self.rollback(phys_out[0..acquired], n_miss);
-                return e;
-            };
-            if (a.hit) {
-                phys_out[acquired] = a.slab;
-                acquired += 1;
-                res.hits += 1;
-                if (a.filling) n_filling_hits += 1;
-                continue;
-            }
-            // A miss: where is it on disk?
+        const bres = try self.pool.acquireBatch(
+            req_slot,
+            gen,
+            layer,
+            pages,
+            phys_out,
+            self.miss_indices,
+            promote,
+            committed_count,
+        );
+        const acquired = bres.acquired;
+        const n_miss: usize = bres.misses;
+        const n_filling_hits: usize = bres.filling_hits;
+        const res: FetchResult = .{ .hits = bres.hits, .misses = bres.misses };
+
+        if (n_miss > 0) {
+            // Single `self.mu` hold to resolve all missed pages' disk locations.
             self.mu.lockUncancelable(io_);
-            const loc = if (self.slots[req_slot].delta) |d| d.locate(layer, page) else null;
+            const delta_opt = self.slots[req_slot].delta;
+            var missing_disk = false;
+            for (self.miss_indices[0..n_miss], 0..) |mi, k| {
+                const slab = phys_out[mi];
+                self.miss_slab[k] = slab;
+                const loc = if (delta_opt) |d| d.locate(layer, pages[mi]) else null;
+                if (loc) |l| {
+                    self.reqs[k] = .{ .fd = l.fd, .offset = l.offset, .dst = self.pool.slabBytes(slab), .tag = @intCast(k) };
+                    self.miss_crc[k] = l.crc;
+                } else {
+                    missing_disk = true;
+                }
+            }
             self.mu.unlock(io_);
-            const l = loc orelse {
-                self.pool.fillFailed(a.slab);
+            if (missing_disk) {
                 self.rollback(phys_out[0..acquired], n_miss);
                 return error.PageNotOnDisk;
-            };
-            phys_out[acquired] = a.slab;
-            acquired += 1;
-            self.reqs[n_miss] = .{ .fd = l.fd, .offset = l.offset, .dst = self.pool.slabBytes(a.slab), .tag = @intCast(n_miss) };
-            self.miss_slab[n_miss] = a.slab;
-            self.miss_crc[n_miss] = l.crc;
-            n_miss += 1;
-            res.misses += 1;
-        }
-        if (n_miss > 0) {
+            }
+
             switch (self.engine.preadBatch(self.reqs[0..n_miss], .p0)) {
                 .ok => {},
                 .busy => {
@@ -681,17 +700,10 @@ pub const Manager = struct {
             };
         }
         if (win) |w| {
-            // All or nothing: a window that cannot take every pin takes none (a half-registered window would unpin
-            // them a second time when it retires).
-            if (@as(usize, w.n_pins) + acquired > w.pins.len or @as(usize, w.n_phys) + acquired > w.phys.len) {
-                const e: Error = if (@as(usize, w.n_pins) + acquired > w.pins.len) error.TooManyPins else error.TooManyPhys;
-                for (phys_out[0..acquired]) |x| self.pool.unpinSlab(x);
-                return e;
-            }
-            for (phys_out[0..acquired]) |s| {
-                self.ring.addPin(w, s) catch unreachable;
-                _ = self.ring.addPhys(w, s) catch unreachable;
-            }
+            @memcpy(w.pins[w.n_pins..][0..acquired], phys_out[0..acquired]);
+            @memcpy(w.phys[w.n_phys..][0..acquired], phys_out[0..acquired]);
+            w.n_pins += @intCast(acquired);
+            w.n_phys += @intCast(acquired);
         }
         return res;
     }

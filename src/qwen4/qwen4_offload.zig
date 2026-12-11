@@ -109,6 +109,8 @@ pub const LayerSlotState = struct {
     pos_base: i32 = 0,
     /// True once context crossed the dense threshold and any initial dense staging buffer was retired.
     dense_retired: bool = false,
+    /// Exclusive upper bound of completed pages left `.pinned_tail` in `page_lut` during Direct LUT mode.
+    direct_unsealed_hi: u32 = 0,
     tails: TailTracker = .{},
 };
 
@@ -142,6 +144,7 @@ pub const RuntimeOptions = struct {
     w_max: usize = kv_offload.io_engine.default_workers,
     gov: ?*governor_mod.Governor = null,
     register_cooler_hooks: bool = true,
+    allow_direct_lut: bool = true,
 };
 
 pub const ResolveKind = enum(u8) { rows, tiled };
@@ -201,10 +204,29 @@ const ResolveJob = struct {
     win_slot: ?*kv_offload.window.Slot = null,
     n_reqs: u8 = 0,
     drain_only: bool = false,
+    is_lookahead: bool = false,
     is_prefill: bool = false,
     use_prefill_slab: bool = false,
     reqs: [max_joined_reqs]QueuedReq = @splat(.{}),
 };
+
+fn parseLookaheadK() u8 {
+    const raw = std.c.getenv("SUSHI_QSA_LOOKAHEAD_K") orelse return 0;
+    const v = std.fmt.parseInt(u8, std.mem.sliceTo(raw, 0), 10) catch return 0;
+    return @min(v, 3);
+}
+
+fn parseDirectLutAllowed() bool {
+    const raw = std.c.getenv("SUSHI_KV_OFFLOAD_DIRECT_LUT") orelse return true;
+    const s = std.mem.sliceTo(raw, 0);
+    return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false"));
+}
+
+fn parseLookaheadRows() u8 {
+    const raw = std.c.getenv("SUSHI_QSA_LOOKAHEAD_ROWS") orelse return 1;
+    const v = std.fmt.parseInt(u8, std.mem.sliceTo(raw, 0), 10) catch return 1;
+    return @max(@min(v, 16), 1);
+}
 
 const p1_max_hint_pages: usize = 1024;
 const p1_max_misses_per_layer: usize = 96;
@@ -263,6 +285,11 @@ pub const RuntimeCounters = struct {
     p1_hits: u64 = 0,
     p1_fetched: u64 = 0,
     p1_dropped_busy: u64 = 0,
+    la_jobs: u64 = 0,
+    la_fetched: u64 = 0,
+    la_recall_hits: u64 = 0,
+    la_recall_total: u64 = 0,
+    la_pread_ns_total: u64 = 0,
     prefetches_issued: u64 = 0,
     prefetches_skipped_expert: u64 = 0,
     preads: u64 = 0,
@@ -271,6 +298,8 @@ pub const RuntimeCounters = struct {
     aborts: u64 = 0,
     worker_errors: u64 = 0,
     wait_ready_calls: u64 = 0,
+    direct_lut_dispatches: u64 = 0,
+    direct_lut_transitions: u64 = 0,
     cpu_resolve_ns_total: u64 = 0,
     cpu_resolve_ns_max: u64 = 0,
     decode_resolve_ns_total: u64 = 0,
@@ -304,6 +333,12 @@ pub const Runtime = struct {
     /// Single contiguous GPU-visible `MTLStorageModeShared` 16 KiB slab pool (`.arena` residency set).
     slab_pool_ext: *api.ExternalSlab,
     slab_pool_arr: Arr,
+    /// Flat GPU-visible `[max_slots * offloaded_layers * lut_stride]` `i32` page->slab LUT for
+    /// Zero-Event GPU-Direct mode when KV fits completely in RAM.
+    page_lut_ext: *api.ExternalSlab,
+    lut_stride: u32,
+    allow_direct_lut: bool = true,
+    direct_lut_active: bool = false,
 
     /// Persistent `W_INFLIGHT = 32` remapped physical block ID ring (`(slab_id << 4) | sub_blk`, int32).
     phys_slab_ext: *api.ExternalSlab,
@@ -315,6 +350,24 @@ pub const Runtime = struct {
     /// so `scheduleResolve` never retains plan-arena tensors across `endExec` (zero `PlanEscape`).
     blocks_slab_ext: *api.ExternalSlab,
     counts_slab_ext: *api.ExternalSlab,
+    /// Dedicated `W_INFLIGHT = 32` ring buffer for Early-Residual QSA Lookahead logical blocks (`int32`).
+    la_blocks_ext: *api.ExternalSlab,
+    la_ring_next: u64 = 0,
+    lookahead_k: u8 = 1,
+    lookahead_rows: u8 = 1,
+    /// Dedicated lookahead pin window holding freshly fetched pages until `ExactResolve(L)` acquires them.
+    la_mu: std.Io.Mutex = .init,
+    la_win: kv_offload.window.Slot = .{},
+    la_win_pins: []SlabId,
+    la_win_phys: []u32,
+    la_win_pins_active: std.atomic.Value(u32) = .init(0),
+    la_win_active: bool = false,
+    la_win_req_slot: u8 = 0,
+    la_win_layer: u8 = std.math.maxInt(u8),
+    /// O(1) generation-stamped hash set of lookahead-predicted pages for exact recall telemetry.
+    la_pred_ht_keys: []u32,
+    la_pred_ht_gen: []u32,
+    la_pred_epoch: u32 = 0,
     /// Optional dedicated single-slot wide-prefill tiled staging buffers (strictly ordered by `ev_gpu_step <-> ev_cpu_ready`).
     prefill_entries: u32 = 0,
     prefill_max_tiles: u32 = 0,
@@ -422,11 +475,18 @@ pub const Runtime = struct {
     p1_hits: std.atomic.Value(u64) = .init(0),
     p1_fetched: std.atomic.Value(u64) = .init(0),
     p1_dropped_busy: std.atomic.Value(u64) = .init(0),
+    la_jobs: std.atomic.Value(u64) = .init(0),
+    la_fetched: std.atomic.Value(u64) = .init(0),
+    la_recall_hits: std.atomic.Value(u64) = .init(0),
+    la_recall_total: std.atomic.Value(u64) = .init(0),
+    la_pread_ns_total: std.atomic.Value(u64) = .init(0),
     prefetches_issued: std.atomic.Value(u64) = .init(0),
     prefetches_skipped_expert: std.atomic.Value(u64) = .init(0),
     aborts: std.atomic.Value(u64) = .init(0),
     worker_errors: std.atomic.Value(u64) = .init(0),
     wait_ready_calls: std.atomic.Value(u64) = .init(0),
+    direct_lut_dispatches: std.atomic.Value(u64) = .init(0),
+    direct_lut_transitions: std.atomic.Value(u64) = .init(0),
     cpu_resolve_ns_total: std.atomic.Value(u64) = .init(0),
     cpu_resolve_ns_max: std.atomic.Value(u64) = .init(0),
     decode_resolve_ns_total: std.atomic.Value(u64) = .init(0),
@@ -470,6 +530,16 @@ pub const Runtime = struct {
         const slab_pool_arr = try api.wrapExternalSlab(slab_pool_ext, 0, &.{@intCast(pool_bytes)}, .uint8);
         errdefer api.free(slab_pool_arr);
 
+        const lut_stride: u32 = @max(@min(opts.n_slabs, @min(opts.max_pages, @as(u32, 32_768))), 64);
+        const lut_bytes: usize = @max(
+            @as(usize, opts.max_slots) * @as(usize, opts.offloaded_layers) * @as(usize, lut_stride) * @sizeOf(i32),
+            4096,
+        );
+        const page_lut_ext = try api.allocExternalSlab(lut_bytes);
+        errdefer api.freeExternalSlab(page_lut_ext);
+        @memset(page_lut_ext.bytes(), 0xFF);
+        const allow_direct_lut = opts.allow_direct_lut and parseDirectLutAllowed();
+
         const phys_bytes: usize = @max(W_INFLIGHT * @as(usize, entries_per_window) * @sizeOf(i32), 4096);
         const phys_slab_ext = try api.allocExternalSlab(phys_bytes);
         errdefer api.freeExternalSlab(phys_slab_ext);
@@ -483,6 +553,10 @@ pub const Runtime = struct {
         const blocks_slab_ext = try api.allocExternalSlab(phys_bytes);
         errdefer api.freeExternalSlab(blocks_slab_ext);
         @memset(blocks_slab_ext.bytes(), 0);
+
+        const la_blocks_ext = try api.allocExternalSlab(phys_bytes);
+        errdefer api.freeExternalSlab(la_blocks_ext);
+        @memset(la_blocks_ext.bytes(), 0);
 
         const counts_slab_ext = try api.allocExternalSlab(tail_bytes);
         errdefer api.freeExternalSlab(counts_slab_ext);
@@ -566,6 +640,16 @@ pub const Runtime = struct {
         errdefer gpa.free(dedup_ht_gen);
         @memset(dedup_ht_gen, 0);
 
+        const la_win_pins = try gpa.alloc(SlabId, max_fetch);
+        errdefer gpa.free(la_win_pins);
+        const la_win_phys = try gpa.alloc(u32, max_fetch);
+        errdefer gpa.free(la_win_phys);
+        const la_pred_ht_keys = try gpa.alloc(u32, ht_cap);
+        errdefer gpa.free(la_pred_ht_keys);
+        const la_pred_ht_gen = try gpa.alloc(u32, ht_cap);
+        errdefer gpa.free(la_pred_ht_gen);
+        @memset(la_pred_ht_gen, 0);
+
         const self = try gpa.create(Runtime);
         errdefer gpa.destroy(self);
         self.* = .{
@@ -582,12 +666,24 @@ pub const Runtime = struct {
             .gov = gov,
             .slab_pool_ext = slab_pool_ext,
             .slab_pool_arr = slab_pool_arr,
+            .page_lut_ext = page_lut_ext,
+            .lut_stride = lut_stride,
+            .allow_direct_lut = allow_direct_lut,
+            .direct_lut_active = allow_direct_lut,
             .phys_slab_ext = phys_slab_ext,
             .entries_per_window = entries_per_window,
             .tail_slab_ext = tail_slab_ext,
             .max_tail_rows_per_window = max_tail_rows,
             .blocks_slab_ext = blocks_slab_ext,
             .counts_slab_ext = counts_slab_ext,
+            .la_blocks_ext = la_blocks_ext,
+            .lookahead_k = parseLookaheadK(),
+            .lookahead_rows = parseLookaheadRows(),
+            .la_win = .{ .index = W_INFLIGHT, .pins = la_win_pins, .phys = la_win_phys },
+            .la_win_pins = la_win_pins,
+            .la_win_phys = la_win_phys,
+            .la_pred_ht_keys = la_pred_ht_keys,
+            .la_pred_ht_gen = la_pred_ht_gen,
             .prefill_entries = prefill_entries,
             .prefill_max_tiles = prefill_max_tiles,
             .prefill_blocks_ext = prefill_blocks_ext,
@@ -634,13 +730,14 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Runtime) void {
-        if (self.jobs_resolved.load(.acquire) > 0) self.logTelemetry("shutdown");
+        if (self.jobs_resolved.load(.acquire) > 0 or self.direct_lut_dispatches.load(.acquire) > 0) self.logTelemetry("shutdown");
         if (self.register_cooler_hooks) {
             api.setExternalEventAbort(null);
             api.setKvOffloadActive(false);
         }
         api.synchronize(api.stream()) catch {};
         self.stopWorker();
+        self.releaseLookaheadPins();
         self.freeAllPendingBoundaries();
         self.manager.destroy();
         self.listener.deinit();
@@ -651,11 +748,17 @@ pub const Runtime = struct {
         if (self.prefill_phys_ext) |s_| api.freeExternalSlab(s_);
         if (self.prefill_blocks_ext) |s_| api.freeExternalSlab(s_);
         api.freeExternalSlab(self.counts_slab_ext);
+        api.freeExternalSlab(self.la_blocks_ext);
         api.freeExternalSlab(self.blocks_slab_ext);
         api.freeExternalSlab(self.tail_slab_ext);
         api.freeExternalSlab(self.phys_slab_ext);
+        api.freeExternalSlab(self.page_lut_ext);
         api.freeExternalSlab(self.slab_pool_ext);
         const gpa = self.gpa;
+        gpa.free(self.la_pred_ht_gen);
+        gpa.free(self.la_pred_ht_keys);
+        gpa.free(self.la_win_phys);
+        gpa.free(self.la_win_pins);
         gpa.free(self.prev_pages_buf);
         gpa.free(self.prev_pages_len);
         gpa.free(self.predict_scratch);
@@ -723,6 +826,105 @@ pub const Runtime = struct {
         return .{ .arr = self.slab_pool_arr, .owned = false };
     }
 
+    pub fn isDirectLutActive(self: *const Runtime) bool {
+        return self.direct_lut_active;
+    }
+
+    pub fn recordDirectLutDispatch(self: *Runtime) void {
+        _ = self.direct_lut_dispatches.fetchAdd(1, .monotonic);
+    }
+
+    inline fn directLutMargin(self: *const Runtime) u32 {
+        return @min(@as(u32, 256), self.n_slabs / 4);
+    }
+
+    fn pageLutSlice(self: *Runtime, req_slot: u8, layer_ord: u8) []i32 {
+        const all: [*]i32 = @ptrCast(@alignCast(self.page_lut_ext.ptr));
+        const pair: usize = @as(usize, req_slot) * @as(usize, self.offloaded_layers) + layer_ord;
+        const base: usize = pair * @as(usize, self.lut_stride);
+        return all[base..][0..self.lut_stride];
+    }
+
+    /// Returns an ephemeral GPU tensor view over `(req_slot, layer_ord)`'s flat `page_lut` slice
+    /// (`[lut_stride]` int32). Ephemeral per-dispatch wrapper is safe in both `dryOn()` and live mode.
+    pub fn pageLutForDispatch(self: *const Runtime, req_slot: u8, layer_ord: u8) !SlabPoolView {
+        const pair: usize = @as(usize, req_slot) * @as(usize, self.offloaded_layers) + layer_ord;
+        const byte_off: usize = pair * @as(usize, self.lut_stride) * @sizeOf(i32);
+        const arr = try api.wrapExternalSlab(
+            self.page_lut_ext,
+            byte_off,
+            &.{@intCast(self.lut_stride)},
+            .int32,
+        );
+        return .{ .arr = arr, .owned = true };
+    }
+
+    fn canKeepDirectLut(self: *const Runtime, extra_slabs: usize, last_page: u32) bool {
+        if (!self.direct_lut_active) return false;
+        if (last_page >= self.lut_stride) return false;
+        return self.manager.pool.occupiedCount() + extra_slabs + self.directLutMargin() < self.n_slabs;
+    }
+
+    /// One-shot race-free fence transitioning from Zero-Event Direct `page_lut` mode to full
+    /// Split-CB SSD offload: syncs GPU once so every in-flight Direct LUT CB finishes before any
+    /// slab can be evicted, seals all completed unsealed pages to SLRU/SSD, and flushes dirty batches.
+    pub fn transitionFromDirectLut(self: *Runtime, s: api.Stream) !void {
+        if (!self.direct_lut_active) return;
+        self.direct_lut_active = false;
+        _ = self.direct_lut_transitions.fetchAdd(1, .acq_rel);
+        try api.synchronize(s);
+        for (0..self.max_slots) |slot| {
+            if (!self.slot_active[slot]) continue;
+            for (0..self.offloaded_layers) |l| {
+                const st = &self.layers[slot][l];
+                if (st.direct_unsealed_hi == 0) continue;
+                const lut = self.pageLutSlice(@intCast(slot), @intCast(l));
+                const hi: usize = @min(st.direct_unsealed_hi, self.lut_stride);
+                for (0..hi) |pg| {
+                    const raw_id = lut[pg];
+                    if (raw_id >= 0 and st.tails.find(@intCast(pg)) == null) {
+                        self.manager.sealTail(@intCast(raw_id));
+                    }
+                }
+                st.direct_unsealed_hi = 0;
+            }
+        }
+        for (0..16) |_| {
+            if (self.manager.flushStep(true) == .idle) break;
+        }
+    }
+
+    fn releaseDirectUnsealedPages(self: *Runtime, req_slot: u8, layer_ord: u8, from_page: u32, commit_seal: bool) void {
+        const st = &self.layers[req_slot][layer_ord];
+        const lut = self.pageLutSlice(req_slot, layer_ord);
+        const hi: usize = @min(st.direct_unsealed_hi, self.lut_stride);
+        if (from_page < hi) {
+            var pg: usize = from_page;
+            while (pg < hi) : (pg += 1) {
+                const raw_id = lut[pg];
+                if (raw_id >= 0 and st.tails.find(@intCast(pg)) == null) {
+                    if (commit_seal) self.manager.sealTail(@intCast(raw_id)) else self.manager.releaseTail(@intCast(raw_id));
+                }
+                lut[pg] = -1;
+            }
+        }
+        if (from_page < st.direct_unsealed_hi) st.direct_unsealed_hi = from_page;
+    }
+
+    fn ageDirectTails(self: *Runtime, st: *LayerSlotState, before_page: u32, keep: usize) void {
+        _ = self;
+        var i: usize = 0;
+        while (i < st.tails.len and st.tails.len > keep) {
+            const f = st.tails.frames[i];
+            if (f.page_id < before_page) {
+                const removed = st.tails.orderedRemove(i);
+                st.direct_unsealed_hi = @max(st.direct_unsealed_hi, removed.page_id + 1);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     pub fn layoutFor(self: *const Runtime, layer_ord: u8) SlabLayout {
         return self.layer_layouts[layer_ord];
     }
@@ -743,6 +945,7 @@ pub const Runtime = struct {
         const io_ = io();
         self.q_mu.lockUncancelable(io_);
         if (!self.worker_busy.load(.acquire) and self.q_len == 0) {
+            self.releaseLookaheadPins();
             self.manager.abort();
         }
         self.q_cv.broadcast(io_);
@@ -755,6 +958,7 @@ pub const Runtime = struct {
         self.q_mu.lockUncancelable(io_);
         defer self.q_mu.unlock(io_);
         if (self.worker_busy.load(.acquire) or self.q_len > 0) return true;
+        if (self.la_win_pins_active.load(.acquire) > 0) return true;
         return self.manager.ring.heldPins() > 0;
     }
 
@@ -776,6 +980,7 @@ pub const Runtime = struct {
                 .clock = .awake,
             } }) catch {};
         }
+        self.releaseLookaheadPins();
         self.manager.abort();
         const base_seq = @max(self.next_seq, self.ev_gpu_step.signaledValue()) + 1;
         self.ev_gpu_step.setSignaledValue(base_seq);
@@ -835,6 +1040,9 @@ pub const Runtime = struct {
 
     pub fn beginRequest(self: *Runtime, req_slot: u8, req_gen: u32, base: ?kv_offload.Manager.Base) !void {
         if (req_slot >= self.max_slots) return error.InvalidSlot;
+        if (base != null and self.direct_lut_active) {
+            try self.transitionFromDirectLut(api.stream());
+        }
         try self.manager.beginRequest(req_slot, req_gen, base);
         self.slot_active[req_slot] = true;
         self.slot_gen[req_slot] = req_gen;
@@ -853,6 +1061,7 @@ pub const Runtime = struct {
         for (0..off_l) |l| {
             self.layers[req_slot][l] = .{ .attached = true };
             self.prev_pages_len[@as(usize, req_slot) * off_l + l] = 0;
+            @memset(self.pageLutSlice(req_slot, @intCast(l)), -1);
         }
     }
 
@@ -862,13 +1071,16 @@ pub const Runtime = struct {
         // Capture live SLRU tier census BEFORE releasing tails / invalidating the request slot!
         const live_census = self.manager.pool.census();
         self.freeSlotPendingBoundaries(req_slot);
-        // Release or seal any live tails before ending request.
+        // Release or seal any live Direct LUT pages & tails before ending request.
         for (0..self.offloaded_layers) |l| {
+            const lo: u8 = @intCast(l);
+            self.releaseDirectUnsealedPages(req_slot, lo, 0, commit_entry != null);
             const st = &self.layers[req_slot][l];
             while (st.tails.len > 0) {
                 const removed = st.tails.orderedRemove(0);
                 if (commit_entry != null) self.manager.sealTail(removed.slab) else self.manager.releaseTail(removed.slab);
             }
+            @memset(self.pageLutSlice(req_slot, lo), -1);
             st.* = .{};
         }
         self.flushDeferredSealsForSlot(req_slot, null, null, commit_entry == null);
@@ -879,7 +1091,17 @@ pub const Runtime = struct {
         self.bound_mask[req_slot] = 0;
         self.last_decode_layer[req_slot] = std.math.maxInt(u8);
         if (self.last_trunk_slot == req_slot) self.last_trunk_slot = null;
-        if (self.jobs_resolved.load(.acquire) > 0) self.logTelemetryWithCensus("req", live_census);
+        if (self.allow_direct_lut and !self.direct_lut_active and self.manager.pool.occupiedCount() == 0) {
+            var any_active = false;
+            for (0..self.max_slots) |i| {
+                if (self.slot_active[i]) {
+                    any_active = true;
+                    break;
+                }
+            }
+            if (!any_active) self.direct_lut_active = true;
+        }
+        if (self.jobs_resolved.load(.acquire) > 0 or self.direct_lut_dispatches.load(.acquire) > 0) self.logTelemetryWithCensus("req", live_census);
         return bytes;
     }
 
@@ -983,10 +1205,12 @@ pub const Runtime = struct {
         if (pb.bytes) |b| self.gpa.free(b);
         pb.* = .{};
         const st = &self.layers[req_slot][layer_ord];
+        self.releaseDirectUnsealedPages(req_slot, layer_ord, 0, false);
         while (st.tails.len > 0) {
             const removed = st.tails.orderedRemove(0);
             self.manager.releaseTail(removed.slab);
         }
+        @memset(self.pageLutSlice(req_slot, layer_ord), -1);
         self.flushDeferredSealsForSlot(req_slot, layer_ord, null, true);
         st.pos = 0;
         st.dense_retired = false;
@@ -1198,15 +1422,22 @@ pub const Runtime = struct {
         while (p <= last_page) : (p += 1) {
             if (st.tails.find(p) == null) missing += 1;
         }
+        if (self.direct_lut_active and !self.canKeepDirectLut(missing, last_page)) {
+            try self.transitionFromDirectLut(s);
+        }
         if (st.tails.len + missing > max_tail_frames) {
-            try self.flushEpoch(s);
-            self.sealCompletedTailsNow(st, first_page, 0);
+            if (self.direct_lut_active) {
+                self.ageDirectTails(st, first_page, 0);
+            } else {
+                try self.flushEpoch(s);
+                self.sealCompletedTailsNow(st, first_page, 0);
+            }
         }
 
         // Proactively seal any completed deferred tail slabs BEFORE `allocTail` so the background
         // flusher receives dirty pages continuously and `Manager.allocTail` never stalls waiting
         // on unsealed `pinned_tail` frames!
-        if (missing > 0) {
+        if (missing > 0 and !self.direct_lut_active) {
             self.drainReadyDeferredSeals(self.ev_gpu_step.signaledValue());
             if (self.manager.pool.occupiedCount() + missing >= self.n_slabs and self.hasDeferredSeals(req_slot)) {
                 try self.flushEpoch(s);
@@ -1219,6 +1450,7 @@ pub const Runtime = struct {
             if (st.tails.find(p) == null) {
                 const slab = self.manager.allocTail(req_slot, layer_ord, p) catch |e| retry: {
                     if (e == error.PoolExhausted) {
+                        if (self.direct_lut_active) try self.transitionFromDirectLut(s);
                         try self.flushEpoch(s);
                         self.flushDeferredSealsForSlot(req_slot, null, null, false);
                         for (0..8) |_| {
@@ -1229,6 +1461,9 @@ pub const Runtime = struct {
                     return e;
                 };
                 errdefer self.manager.releaseTail(slab);
+                if (self.direct_lut_active and p < self.lut_stride) {
+                    self.pageLutSlice(req_slot, layer_ord)[p] = @intCast(slab);
+                }
                 try st.tails.append(.{ .page_id = p, .slab = slab, .write_seq = 0 });
             }
         }
@@ -1273,6 +1508,10 @@ pub const Runtime = struct {
         }
         const cur_page: u32 = @intCast((st.pos / layout.ratio) / layout.blocks_per_slab);
         const keep: usize = self.keep_unsealed_tails;
+        if (self.direct_lut_active) {
+            self.ageDirectTails(st, cur_page, keep);
+            return;
+        }
         var i: usize = 0;
         while (i < st.tails.len and st.tails.len > keep) {
             const f = st.tails.frames[i];
@@ -1301,6 +1540,7 @@ pub const Runtime = struct {
     /// Seals all pinned tail slabs of `(req_slot, layer_ord)` after GPU sync (used prior to `.kvp` commit).
     pub fn sealAllLayerTails(self: *Runtime, req_slot: u8, layer_ord: u8, s: api.Stream) !void {
         if (api.core_mod.dryOn()) return;
+        if (self.direct_lut_active) try self.transitionFromDirectLut(s);
         try self.flushEpoch(s);
         const st = &self.layers[req_slot][layer_ord];
         while (st.tails.len > 0) {
@@ -1324,6 +1564,7 @@ pub const Runtime = struct {
         const rem_tok: usize = target_tokens % layout.page_tokens;
         if (seed_full_pages == 0 or target_full_pages <= seed_full_pages) return 0;
 
+        try self.transitionFromDirectLut(s);
         try self.sealAllLayerTails(req_slot, layer_ord, s);
         while (self.manager.flushStep(true) != .idle) {}
 
@@ -1377,6 +1618,42 @@ pub const Runtime = struct {
         const keep_pages: u32 = @intCast(new_pos / layout.page_tokens);
         const rem: usize = new_pos % layout.page_tokens;
         const drop_from: u32 = if (rem == 0) keep_pages else keep_pages + 1;
+
+        // Direct LUT path: every page is `.pinned_tail` in RAM & `page_lut` (zero SSD I/O, zero `hydrateBoundary`).
+        if (self.direct_lut_active) {
+            var need_drop = drop_from < st.direct_unsealed_hi;
+            for (0..st.tails.len) |ti| {
+                if (st.tails.frames[ti].page_id >= drop_from) {
+                    need_drop = true;
+                    break;
+                }
+            }
+            if (need_drop) {
+                try api.synchronize(s);
+                const lut = self.pageLutSlice(req_slot, layer_ord);
+                var ti: usize = 0;
+                while (ti < st.tails.len) {
+                    const f = st.tails.frames[ti];
+                    if (f.page_id >= drop_from) {
+                        const removed = st.tails.orderedRemove(ti);
+                        if (removed.page_id < self.lut_stride) lut[removed.page_id] = -1;
+                        self.manager.releaseTail(removed.slab);
+                    } else {
+                        ti += 1;
+                    }
+                }
+                self.releaseDirectUnsealedPages(req_slot, layer_ord, drop_from, false);
+            }
+            if (rem > 0 and st.tails.find(keep_pages) == null and keep_pages < st.direct_unsealed_hi and keep_pages < self.lut_stride) {
+                const raw_id = self.pageLutSlice(req_slot, layer_ord)[keep_pages];
+                if (raw_id >= 0) {
+                    if (st.tails.len >= max_tail_frames) self.ageDirectTails(st, keep_pages, max_tail_frames - 1);
+                    try st.tails.append(.{ .page_id = keep_pages, .slab = @intCast(raw_id), .write_seq = 0 });
+                }
+            }
+            st.pos = new_pos;
+            return;
+        }
 
         // Fast path: rollback stays strictly inside this layer's pinned unsealed tail slabs
         // (no sealed/SSD pages affected and no deferred seals >= keep_pages).
@@ -1608,6 +1885,91 @@ pub const Runtime = struct {
         return out;
     }
 
+    pub fn lookaheadK(self: *const Runtime) u8 {
+        return self.lookahead_k;
+    }
+
+    pub fn lookaheadRows(self: *const Runtime) u8 {
+        return self.lookahead_rows;
+    }
+
+    /// Returns whether Early-Residual QSA Lookahead should fire for `(layer_ord, logical_pos)`:
+    /// true during `dryOn()` (so arena probes size cleanly) or when `lookahead_k > 0` and pages
+    /// actually spilled to SSD (skipping 4K in-RAM workloads with zero overhead).
+    pub fn shouldLookahead(self: *const Runtime, layer_ord: u8, logical_pos: usize) bool {
+        if (api.core_mod.dryOn()) return self.lookahead_k > 0;
+        if (self.direct_lut_active or self.lookahead_k == 0 or layer_ord >= self.offloaded_layers) return false;
+        const layout = self.layer_layouts[layer_ord];
+        const layer_pages: usize = logical_pos / layout.page_tokens;
+        const est_total_pages: usize = layer_pages * @as(usize, self.offloaded_layers);
+        const usable_slabs: usize = self.n_slabs -| (@as(usize, self.offloaded_layers) * 2);
+        return est_total_pages > usable_slabs or self.manager.engine.reads.load(.monotonic) > 0;
+    }
+
+    fn releaseLookaheadPinsLocked(self: *Runtime) void {
+        if (self.la_win.n_pins > 0) {
+            for (self.la_win.pins[0..self.la_win.n_pins]) |id| {
+                self.manager.pool.unpinSlab(id);
+            }
+            self.la_win.n_pins = 0;
+            self.la_win.n_phys = 0;
+            self.la_win_pins_active.store(0, .release);
+        }
+        self.la_win.n_phys = 0;
+        self.la_win_active = false;
+        self.la_win_layer = std.math.maxInt(u8);
+    }
+
+    pub fn releaseLookaheadPins(self: *Runtime) void {
+        const io_ = io();
+        self.la_mu.lockUncancelable(io_);
+        defer self.la_mu.unlock(io_);
+        self.releaseLookaheadPinsLocked();
+    }
+
+    /// Enqueues an Early-Residual QSA Lookahead prefetch job for a downstream sparse layer (`L`).
+    /// Stages `r.blocks_arr` into `la_blocks_ext` (zero arena retain), emits `ev_gpu_step = seq`
+    /// with NO `waitReady` stall, and wakes `workerMain` to fetch + pin `la_pages` via full `W=16`
+    /// P0 `preadBatch` behind the intervening GDN+MoE layers. Strict no-op during `plan.Mode.dry`.
+    pub fn scheduleLookahead(self: *Runtime, r: ResolveReq) !u64 {
+        if (api.core_mod.dryOn()) return 0;
+        if (self.poisoned.load(.acquire)) return error.Poisoned;
+        if (r.req_slot >= self.max_slots or r.layer_ord >= self.offloaded_layers) return error.InvalidSlot;
+        const elems: u32 = r.rows * r.cols;
+        if (elems == 0 or elems > self.entries_per_window or r.rows > self.max_tail_rows_per_window) return 0;
+
+        const la_idx: usize = @intCast(self.la_ring_next % W_INFLIGHT);
+        self.la_ring_next += 1;
+        const byte_off: usize = la_idx * @as(usize, self.entries_per_window) * @sizeOf(i32);
+        const blk_t = try api.core_mod.ready(r.blocks_arr);
+        const dst_blk = try api.wrapExternalSlab(self.la_blocks_ext, byte_off, blk_t.dims(), .int32);
+        defer api.free(dst_blk);
+        try api.copyInto(dst_blk, r.blocks_arr);
+
+        const seq = self.next_seq + 1;
+        self.next_seq = seq;
+
+        var job: ResolveJob = .{
+            .seq = seq,
+            .n_reqs = 1,
+            .is_lookahead = true,
+            .is_prefill = false,
+        };
+        job.reqs[0] = .{
+            .req_slot = r.req_slot,
+            .layer_ord = r.layer_ord,
+            .kind = .rows,
+            .rows = r.rows,
+            .cols = r.cols,
+            .logical_kL = r.logical_kL,
+            .blocks_ptr = @intFromPtr(self.la_blocks_ext.ptr) + byte_off,
+            .is_prefill = false,
+        };
+        try self.enqueueJob(job);
+        try api.encodeExternalSignal(self.ev_gpu_step, seq);
+        return seq;
+    }
+
     pub fn waitReady(self: *Runtime, seq: u64) !void {
         if (api.core_mod.dryOn() or seq == 0) return;
         _ = self.wait_ready_calls.fetchAdd(1, .monotonic);
@@ -1637,6 +1999,7 @@ pub const Runtime = struct {
                 .clock = .awake,
             } }) catch {};
         }
+        self.releaseLookaheadPins();
         if (self.worker_errors.load(.acquire) != 0) return error.Qwen4OffloadWorkerError;
     }
 
@@ -1666,6 +2029,11 @@ pub const Runtime = struct {
             .p1_hits = self.p1_hits.load(.acquire),
             .p1_fetched = self.p1_fetched.load(.acquire),
             .p1_dropped_busy = self.p1_dropped_busy.load(.acquire),
+            .la_jobs = self.la_jobs.load(.acquire),
+            .la_fetched = self.la_fetched.load(.acquire),
+            .la_recall_hits = self.la_recall_hits.load(.acquire),
+            .la_recall_total = self.la_recall_total.load(.acquire),
+            .la_pread_ns_total = self.la_pread_ns_total.load(.acquire),
             .prefetches_issued = self.prefetches_issued.load(.acquire),
             .prefetches_skipped_expert = self.prefetches_skipped_expert.load(.acquire),
             .preads = ms.preads,
@@ -1674,6 +2042,8 @@ pub const Runtime = struct {
             .aborts = self.aborts.load(.acquire),
             .worker_errors = self.worker_errors.load(.acquire),
             .wait_ready_calls = self.wait_ready_calls.load(.acquire),
+            .direct_lut_dispatches = self.direct_lut_dispatches.load(.acquire),
+            .direct_lut_transitions = self.direct_lut_transitions.load(.acquire),
             .cpu_resolve_ns_total = self.cpu_resolve_ns_total.load(.acquire),
             .cpu_resolve_ns_max = self.cpu_resolve_ns_max.load(.acquire),
             .decode_resolve_ns_total = self.decode_resolve_ns_total.load(.acquire),
@@ -1702,8 +2072,23 @@ pub const Runtime = struct {
         const p1_f: f64 = @floatFromInt(@max(st.prefetches_issued, 1));
         const p1_us: f64 = @floatFromInt(st.p1_prefetch_ns_total);
         const p1_us_mean: f64 = p1_us / (p1_f * 1000.0);
+        const la_f: f64 = @floatFromInt(@max(st.la_jobs, 1));
+        const la_recall_pct: f64 = if (st.la_recall_total > 0)
+            (@as(f64, @floatFromInt(st.la_recall_hits)) * 100.0) / @as(f64, @floatFromInt(st.la_recall_total))
+        else
+            0.0;
+        const la_pread_us: f64 = @as(f64, @floatFromInt(st.la_pread_ns_total)) / (la_f * 1000.0);
+        var la_buf: [192]u8 = undefined;
+        const la_str = std.fmt.bufPrint(&la_buf, "la(jobs={d} recall={d:.1}% fetched={d} pread_us={d:.1}) lut(disp={d} trans={d})", .{
+            st.la_jobs,
+            la_recall_pct,
+            st.la_fetched,
+            la_pread_us,
+            st.direct_lut_dispatches,
+            st.direct_lut_transitions,
+        }) catch "la(...)";
         log.info(
-            "[qwen4-offload] {s}: decode(jobs={d} p0_hits={d} ({d:.1}%) p0_misses={d} early_m={d} steady_m={d} trunk_m={d} mtp_m={d} resolve_us(mean={d:.1},max={d:.1}) p0_pread_us={d:.1}) prefill(jobs={d} p0_hits={d} p0_misses={d} promo={d}) p1(hints={d} hits={d} fetched={d} dropped_busy={d} us={d:.1}) pool(prot={d}/{d} prob={d} scan={}) io(preads={d} pwrites={d} evictions={d} waits={d})\n",
+            "[qwen4-offload] {s}: decode(jobs={d} p0_hits={d} ({d:.1}%) p0_misses={d} early_m={d} steady_m={d} trunk_m={d} mtp_m={d} resolve_us(mean={d:.1},max={d:.1}) p0_pread_us={d:.1}) {s} prefill(jobs={d} p0_hits={d} p0_misses={d} promo={d}) p1(hints={d} hits={d} fetched={d} dropped_busy={d} us={d:.1}) pool(prot={d}/{d} prob={d} scan={}) io(preads={d} pwrites={d} evictions={d} waits={d})\n",
             .{
                 tag,
                 st.decode_jobs,
@@ -1717,6 +2102,7 @@ pub const Runtime = struct {
                 d_res_mean,
                 d_res_max,
                 d_p0_us,
+                la_str,
                 st.prefill_jobs,
                 st.prefill_p0_hits,
                 st.prefill_p0_misses,
@@ -1946,6 +2332,7 @@ pub const Runtime = struct {
 
             self.q_mu.lockUncancelable(io_);
             if (self.poisoned.load(.acquire)) {
+                self.releaseLookaheadPins();
                 self.manager.abort();
             }
             if (job.seq > self.q_done_seq) self.q_done_seq = job.seq;
@@ -1971,6 +2358,13 @@ pub const Runtime = struct {
         self.manager.ring.observeGpuStep(job.seq);
         self.drainReadyDeferredSeals(job.seq);
         if (job.drain_only) return;
+        if (job.is_lookahead) {
+            self.p0_resolving.store(true, .release);
+            self.processLookaheadReq(job.reqs[0], job.seq);
+            self.ev_cpu_ready.setSignaledValue(job.seq);
+            self.p0_resolving.store(false, .release);
+            return;
+        }
 
         // Mark P0 active ONLY across the actual resolve window (NOT while waiting on `ev_gpu_step`),
         // so `p1Worker` can prefetch at full QD=16 across the ~2–3 ms inter-layer GPU compute gap.
@@ -2040,6 +2434,8 @@ pub const Runtime = struct {
         }
 
         if (!ok or job.is_prefill or self.poisoned.load(.acquire)) return;
+        // Zero-miss RAM-resident fast exit: skip all P1 work when no SSD reads have ever occurred.
+        if (self.manager.engine.reads.load(.monotonic) == 0) return;
 
         // (D) Non-blocking Phase-1 hint handoff to dedicated `p1Worker` (NEVER runs SSD I/O on `workerMain`!).
         if (self.gov.expert_active.load(.acquire) > 0) {
@@ -2073,6 +2469,9 @@ pub const Runtime = struct {
                     }
                 }
             }
+            // When Early-Residual QSA Lookahead is active on trunk layers, suppress P1 on trunk targets
+            // so `p1WorkerMain` never competes for NVMe bandwidth or causes extra evictions.
+            if (self.lookahead_k > 0 and self.la_jobs.load(.monotonic) > 0 and target_layer < trunk_count) continue;
             const cur_m = req_misses[ri];
             const prev_target_m = self.last_layer_misses[r.req_slot][target_layer];
             self.last_layer_misses[r.req_slot][r.layer_ord] = cur_m;
@@ -2313,6 +2712,116 @@ pub const Runtime = struct {
         }
     }
 
+    inline fn nextLaPredEpoch(self: *Runtime) u32 {
+        const next = self.la_pred_epoch +% 1;
+        if (next == 0) {
+            @memset(self.la_pred_ht_gen, 0);
+            self.la_pred_epoch = 1;
+            return 1;
+        }
+        self.la_pred_epoch = next;
+        return next;
+    }
+
+    inline fn laPredInsert(self: *Runtime, page_id: u32, epoch: u32) void {
+        const mask = self.dedup_ht_mask;
+        var slot: usize = (@as(usize, page_id) *% 2654435761) & mask;
+        while (true) {
+            if (self.la_pred_ht_gen[slot] != epoch) {
+                self.la_pred_ht_gen[slot] = epoch;
+                self.la_pred_ht_keys[slot] = page_id;
+                return;
+            }
+            if (self.la_pred_ht_keys[slot] == page_id) return;
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    inline fn laPredContains(self: *const Runtime, page_id: u32, epoch: u32) bool {
+        const mask = self.dedup_ht_mask;
+        var slot: usize = (@as(usize, page_id) *% 2654435761) & mask;
+        while (self.la_pred_ht_gen[slot] == epoch) {
+            if (self.la_pred_ht_keys[slot] == page_id) return true;
+            slot = (slot + 1) & mask;
+        }
+        return false;
+    }
+
+    /// Runs an Early-Residual QSA Lookahead fetch on `workerMain` using the full `W=16` P0 `preadBatch`
+    /// pool, pinning all predicted pages in `self.la_win` until `ExactResolve(L)` acquires them.
+    fn processLookaheadReq(self: *Runtime, r: QueuedReq, job_seq: u64) void {
+        if (self.poisoned.load(.acquire)) return;
+        // If GPU has already signaled `ExactResolve` (`> job_seq`), skip stale lookahead in 10 ns
+        // so `ExactResolve` never queues behind lookahead I/O.
+        if (self.ev_gpu_step.signaledValue() > job_seq) return;
+        const blk_src: [*]const i32 = @ptrFromInt(r.blocks_ptr);
+        const layout = self.layer_layouts[r.layer_ord];
+        const rows: usize = r.rows;
+        const cols: usize = r.cols;
+        const max_valid_blk: u32 = @intCast((@as(usize, r.logical_kL) + layout.ratio - 1) / layout.ratio);
+        const bps: u32 = layout.blocks_per_slab;
+
+        const io_ = io();
+        self.la_mu.lockUncancelable(io_);
+        defer self.la_mu.unlock(io_);
+        self.releaseLookaheadPinsLocked();
+
+        const epoch = self.nextDedupEpoch();
+        var n_unique: u32 = 0;
+        for (0..rows) |s_row| {
+            self.dedupRowRangeSimd(blk_src, s_row * cols, cols, max_valid_blk, bps, epoch, &n_unique) catch return;
+        }
+        if (n_unique == 0) return;
+
+        const pred_ep = self.nextLaPredEpoch();
+        for (self.dedup_pages[0..n_unique]) |pg| {
+            self.laPredInsert(pg, pred_ep);
+        }
+
+        const t0 = std.Io.Clock.awake.now(io_).nanoseconds;
+        const fres = self.manager.fetch(
+            r.req_slot,
+            r.layer_ord,
+            self.dedup_pages[0..n_unique],
+            self.dedup_phys[0..n_unique],
+            &self.la_win,
+        ) catch |err| retry: {
+            if (err != error.PoolExhausted) {
+                self.releaseLookaheadPinsLocked();
+                return;
+            }
+            // Release any partial pins from the failed fetch and flush dirty slabs once before retrying.
+            self.releaseLookaheadPinsLocked();
+            self.drainReadyDeferredSeals(self.ev_gpu_step.signaledValue());
+            for (0..8) |_| {
+                if (self.manager.flushStep(true) == .idle) break;
+            }
+            break :retry self.manager.fetch(
+                r.req_slot,
+                r.layer_ord,
+                self.dedup_pages[0..n_unique],
+                self.dedup_phys[0..n_unique],
+                &self.la_win,
+            ) catch {
+                self.releaseLookaheadPinsLocked();
+                return;
+            };
+        };
+        const t1 = std.Io.Clock.awake.now(io_).nanoseconds;
+        const la_ns: u64 = @intCast(@max(t1 - t0, 0));
+
+        self.la_win_pins_active.store(self.la_win.n_pins, .release);
+        self.la_win_active = true;
+        self.la_win_req_slot = r.req_slot;
+        self.la_win_layer = r.layer_ord;
+
+        _ = self.la_jobs.fetchAdd(1, .monotonic);
+        if (fres.misses > 0) {
+            _ = self.la_fetched.fetchAdd(fres.misses, .monotonic);
+            _ = self.la_pread_ns_total.fetchAdd(la_ns, .monotonic);
+        }
+    }
+
     fn resolveOneReq(self: *Runtime, r: QueuedReq, phys_dst: [*]i32, tail_dst: [*]i32, win_slot: ?*kv_offload.window.Slot) !u32 {
         const blk_src: [*]const i32 = @ptrFromInt(r.blocks_ptr);
         const layout = self.layer_layouts[r.layer_ord];
@@ -2326,9 +2835,6 @@ pub const Runtime = struct {
         const epoch = self.nextDedupEpoch();
         var n_unique: u32 = 0;
         var out_misses: u32 = 0;
-        var committed_count: u32 = 0;
-        const is_mtp_layer = self.mtp_layer_ord != null and r.layer_ord == self.mtp_layer_ord.?;
-        const use_speculative = (!r.is_prefill) and r.kind == .rows and rows > 1 and !is_mtp_layer;
 
         if (r.kind == .rows) {
             for (0..rows) |s_row| {
@@ -2349,8 +2855,6 @@ pub const Runtime = struct {
                 } else {
                     self.dedup_tail_remap[s_row] = sentinel;
                 }
-                // Row 0 is the committed token; rows `1..rows-1` in trunk MTP verify are speculative drafts.
-                if (s_row == 0) committed_count = n_unique;
             }
         } else {
             const counts_src: [*]const i32 = @ptrFromInt(r.counts_ptr);
@@ -2362,23 +2866,31 @@ pub const Runtime = struct {
             }
         }
 
+        // Measure exact Lookahead recall when `la_win` holds predicted pages for this `(req_slot, layer_ord)`,
+        // and guarantee `la_win` pins are released immediately after `fetch` (zero-eviction handoff!).
+        const had_la_match = (!r.is_prefill) and self.la_win_active and
+            self.la_win_req_slot == r.req_slot and self.la_win_layer == r.layer_ord;
+        if (had_la_match and n_unique > 0) {
+            const pred_ep = self.la_pred_epoch;
+            var matched: u64 = 0;
+            for (self.dedup_pages[0..n_unique]) |pg| {
+                if (self.laPredContains(pg, pred_ep)) matched += 1;
+            }
+            _ = self.la_recall_hits.fetchAdd(matched, .monotonic);
+            _ = self.la_recall_total.fetchAdd(n_unique, .monotonic);
+        }
+        defer if (had_la_match) self.releaseLookaheadPins();
+
         if (n_unique > 0) {
             const io_ = io();
             const t_p0_start = std.Io.Clock.awake.now(io_).nanoseconds;
+            // Route all decode/MTP-verify rows through normal committed `fetch` (proven faster than
+            // `spec_quarantine` at 64K where MTP draft acceptance is ~77%).
             const fres = (if (r.is_prefill)
                 self.manager.fetchPrefill(
                     r.req_slot,
                     r.layer_ord,
                     self.dedup_pages[0..n_unique],
-                    self.dedup_phys[0..n_unique],
-                    win_slot,
-                )
-            else if (use_speculative)
-                self.manager.fetchSpeculative(
-                    r.req_slot,
-                    r.layer_ord,
-                    self.dedup_pages[0..n_unique],
-                    committed_count,
                     self.dedup_phys[0..n_unique],
                     win_slot,
                 )
@@ -2391,6 +2903,8 @@ pub const Runtime = struct {
                     win_slot,
                 )) catch |err| retry: {
                 if (err != error.PoolExhausted) return err;
+                // Release lookahead pins if held so tiny pools never deadlock on residual miss retries.
+                if (self.la_win_pins_active.load(.acquire) > 0) self.releaseLookaheadPins();
                 // Dirty slabs from a just-finished prefill append may still be flushing to SSD;
                 // drain ready deferred seals, help flush dirty batches, and retry cleanly.
                 var attempt: usize = 0;
@@ -2407,15 +2921,6 @@ pub const Runtime = struct {
                             r.req_slot,
                             r.layer_ord,
                             self.dedup_pages[0..n_unique],
-                            self.dedup_phys[0..n_unique],
-                            win_slot,
-                        )
-                    else if (use_speculative)
-                        self.manager.fetchSpeculative(
-                            r.req_slot,
-                            r.layer_ord,
-                            self.dedup_pages[0..n_unique],
-                            committed_count,
                             self.dedup_phys[0..n_unique],
                             win_slot,
                         )

@@ -2029,9 +2029,10 @@ pub fn splitKAttnSlabDispatch(
         const mconfig = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(mconfig);
         const o_shape = [_]c_int{ qs[0], qs[1], seq_len, k.dv };
+        const merge_tg: c_int = if (k.dv >= 64 and @rem(k.dv, 64) == 0) 64 else k.dv;
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mconfig, &o_shape, 4, k.dtype));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mconfig, k.dv, seq_len, qs[1]));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mconfig, k.dv, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mconfig, merge_tg, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mconfig, "T", k.dtype));
 
         qsa_attn_slab_cfgs.put(k, .{ config, mconfig });

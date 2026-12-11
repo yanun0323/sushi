@@ -883,6 +883,132 @@ pub const Pool = struct {
         return n;
     }
 
+    pub const BatchResult = struct {
+        hits: u32 = 0,
+        misses: u32 = 0,
+        filling_hits: u32 = 0,
+        acquired: usize = 0,
+    };
+
+    /// Zero-miss fast path: checks if ALL `pages` of `(req_slot, req_gen, layer)` are already
+    /// resident (not `.filling`) under ONE `pool.mu` lock with 8-ahead hash prefetch. If all hit,
+    /// pins & touches every slab in the same lock hold and returns `true`; if ANY page misses or
+    /// is `.filling`, returns `false` with zero mutations and zero rollback.
+    pub fn tryAcquireBatchResident(
+        self: *Pool,
+        req_slot: u8,
+        req_gen: u32,
+        layer: u8,
+        pages: []const u32,
+        phys_out: []SlabId,
+        promote: bool,
+    ) bool {
+        std.debug.assert(phys_out.len >= pages.len);
+        const prefetch_ahead = 8;
+        self.lock();
+        defer self.unlock();
+        for (pages, 0..) |pg, i| {
+            if (i + prefetch_ahead < pages.len) {
+                const ahead: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = pages[i + prefetch_ahead] };
+                @prefetch(&self.table[self.home(ahead)], .{ .rw = .read, .locality = 3, .cache = .data });
+            }
+            const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = pg };
+            const pos = self.tableFind(key) orelse return false;
+            const id = self.table[pos];
+            if (self.slabs[id].state == .filling) return false;
+            phys_out[i] = id;
+        }
+        for (phys_out[0..pages.len], 0..) |id, i| {
+            const s = &self.slabs[id];
+            _ = s.pin_count.fetchAdd(1, .acq_rel);
+            if (promote) {
+                if ((i & 7) == 0) self.ageStep();
+                self.noteHit();
+                if (!(s.tier == .protected and s.prev == nil)) {
+                    self.touchOnHit(id);
+                }
+            }
+        }
+        self.counters.hits += pages.len;
+        return true;
+    }
+
+    /// Batched acquire for all `pages` under ONE `pool.mu` lock with 8-ahead hash prefetch.
+    /// Records miss indices into `miss_indices[0..res.misses]`. On error (`PoolExhausted`),
+    /// rolls back every pin and `.filling` slab claimed so far atomically before unlocking.
+    pub fn acquireBatch(
+        self: *Pool,
+        req_slot: u8,
+        req_gen: u32,
+        layer: u8,
+        pages: []const u32,
+        phys_out: []SlabId,
+        miss_indices: []u32,
+        promote: bool,
+        committed_count: usize,
+    ) Error!BatchResult {
+        std.debug.assert(phys_out.len >= pages.len and miss_indices.len >= pages.len);
+        const prefetch_ahead = 8;
+        self.lock();
+        defer self.unlock();
+        var res: BatchResult = .{};
+        for (pages, 0..) |pg, i| {
+            if (i + prefetch_ahead < pages.len) {
+                const ahead: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = pages[i + prefetch_ahead] };
+                @prefetch(&self.table[self.home(ahead)], .{ .rw = .read, .locality = 3, .cache = .data });
+            }
+            const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = pg };
+            const is_committed = promote and i < committed_count;
+            if (is_committed and (i & 7) == 0) self.ageStep();
+            if (self.tableFind(key)) |pos| {
+                const id = self.table[pos];
+                const s = &self.slabs[id];
+                _ = s.pin_count.fetchAdd(1, .acq_rel);
+                if (is_committed) {
+                    self.noteHit();
+                    if (!(s.tier == .protected and s.prev == nil)) {
+                        self.touchOnHit(id);
+                    }
+                }
+                self.counters.hits += 1;
+                phys_out[i] = id;
+                res.hits += 1;
+                if (s.state == .filling) res.filling_hits += 1;
+                res.acquired = i + 1;
+                continue;
+            }
+            var evicted: ?PageKey = null;
+            const kind: EvictKind = if (!promote) .prefill else .demand;
+            const id = self.takeSlab(&evicted, kind, layer) catch |err| {
+                // Roll back all non-miss pins first, then free every `.filling` miss slab we claimed.
+                var m_cur: usize = 0;
+                for (0..i) |j| {
+                    if (m_cur < res.misses and miss_indices[m_cur] == j) {
+                        m_cur += 1;
+                        continue;
+                    }
+                    _ = self.slabs[phys_out[j]].pin_count.fetchSub(1, .acq_rel);
+                }
+                for (miss_indices[0..res.misses]) |mi| {
+                    self.freeSlab(phys_out[mi]);
+                }
+                return err;
+            };
+            self.arm(id, key, .filling);
+            if (!promote or is_committed) {
+                self.probPushHead(id);
+            } else {
+                self.specPushHead(id);
+            }
+            self.counters.misses += 1;
+            phys_out[i] = id;
+            miss_indices[res.misses] = @intCast(i);
+            res.misses += 1;
+            res.acquired = i + 1;
+        }
+        return res;
+    }
+
     /// Pins the page's slab, claiming one when it is absent. A miss comes back in state `filling` inside
     /// `probation` (`hit_count = 0`): read the page into `slabBytes(slab)`, then `fillDone`.
     pub fn acquire(self: *Pool, key: PageKey) Error!Acquired {

@@ -1681,7 +1681,448 @@ test "qwen4 offload: MTP verify routes draft-only misses to spec_quarantine and 
     try rt.flushEpoch(s);
     try rt.manager.pool.verify();
     const c = rt.manager.pool.census();
-    try testing.expect(c.spec_n >= 3);
+    // Committed routing keeps MTP verify pages in normal committed tiers (zero `spec_quarantine` churn).
+    try testing.expectEqual(@as(u32, 0), c.spec_n);
     try testing.expectEqual(@as(u64, 0), rt.stats().worker_errors);
     _ = try rt.endRequest(0, null);
+}
+
+test "qwen4 offload: Early-Residual Lookahead populates slab_pool ahead of ExactResolve with 0 residual misses, 0.0 bit-exact parity, and 0 pin leaks on abort" {
+    try api.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const hq: c_int = 16;
+    const hkv: c_int = 2;
+    const hd: c_int = 256;
+    const ratio: c_int = 4;
+    const kv_cfg = KVQuantConfig.affine(8);
+    const layout = try SlabLayout.init(@intCast(hkv), @intCast(hd), 8, @intCast(ratio));
+
+    const rt = try qwen4_offload.Runtime.create(testing.allocator, .{
+        .hkv = @intCast(hkv),
+        .head_dim = @intCast(hd),
+        .ratio = @intCast(ratio),
+        .trunk_kv = kv_cfg,
+        .offloaded_layers = 1,
+        .geometry = .{
+            .page_bytes = layout.page_bytes,
+            .page_tokens = @intCast(layout.page_tokens),
+            .offloaded_layers = 1,
+            .pinned_tail_slabs_per_layer = 2,
+            .max_unique_pages_per_window = 32,
+            .max_pinned_windows = 1,
+        },
+        .n_slabs = 48,
+        .max_slots = 1,
+        .dir = dir,
+        .lru_headroom_slabs = 4,
+        .keep_unsealed_tails = 1,
+        .entries_per_window = 512,
+        .max_tail_rows_per_window = 16,
+    });
+    defer rt.destroy();
+    try rt.beginRequest(0, 1, null);
+
+    var prng = std.Random.DefaultPrng.init(0x100A_4EAD);
+    const rnd = prng.random();
+    const seed_len: usize = 120; // 10 kv8 pages
+    const target_len: usize = 960; // 80 full kv8 pages (> 48 slabs -> pages 0..40 evicted to SSD!)
+    const k_seed = try makeBf16Tensor(rnd, &.{ 1, hkv, @intCast(seed_len), hd });
+    defer _ = mlx.mlx_array_free(k_seed);
+    const v_seed = try makeBf16Tensor(rnd, &.{ 1, hkv, @intCast(seed_len), hd });
+    defer _ = mlx.mlx_array_free(v_seed);
+    try appendTokensToOffload(rt, 0, 0, k_seed, v_seed, seed_len, 60);
+    _ = try rt.hydrateBenchLayer(0, 0, target_len, s);
+    rt.lookahead_k = 1;
+    try testing.expect(rt.shouldLookahead(0, target_len));
+
+    // 1. Schedule Early-Residual Lookahead for 12 evicted blocks (pages 0..33), NO `waitReady`.
+    var blk_ids: [12]i32 = .{ 0, 9, 18, 27, 36, 45, 54, 63, 72, 81, 90, 99 };
+    const blk_arr = try mlx.newData(&blk_ids, &.{ 1, 1, 12 }, .int32);
+    defer _ = mlx.mlx_array_free(blk_arr);
+    const la_seq = try rt.scheduleLookahead(.{
+        .req_slot = 0,
+        .layer_ord = 0,
+        .kind = .rows,
+        .rows = 1,
+        .cols = 12,
+        .logical_kL = @intCast(target_len),
+        .blocks_arr = blk_arr,
+        .is_prefill = false,
+    });
+    try testing.expect(la_seq > 0);
+
+    // 2. Run ExactResolve for identical blocks -> Lookahead pins hand off with 0 residual P0 misses!
+    const q = try makeBf16Tensor(rnd, &.{ 1, hq, 1, hd });
+    defer _ = mlx.mlx_array_free(q);
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    var out_la: mlx.mlx_array = .{ .ctx = null };
+    defer if (out_la.ctx != null) {
+        _ = mlx.mlx_array_free(out_la);
+    };
+    {
+        var rw = try rt.scheduleResolve(&.{.{
+            .req_slot = 0,
+            .layer_ord = 0,
+            .kind = .rows,
+            .rows = 1,
+            .cols = 12,
+            .logical_kL = @intCast(target_len),
+            .blocks_arr = blk_arr,
+            .is_prefill = false,
+        }});
+        defer rw.deinit();
+        try rt.waitReady(rw.seq);
+        out_la = (try qwen4_qsa_gather.gatherQsa256Slab(s, q, rt.slab_pool_arr, scale, rw.phys_arrs[0], rw.tail_arrs[0], layout.metaHeader(@intCast(target_len), @intCast(rt.n_slabs)), layout.bits, ratio)) orelse return error.TestUnexpectedResult;
+        try mlx.check(mlx.mlx_array_eval(out_la));
+    }
+    try rt.flushEpoch(s);
+    const st1 = rt.stats();
+    try testing.expectEqual(@as(u64, 0), st1.worker_errors);
+    try testing.expectEqual(@as(u64, 1), st1.la_jobs);
+    try testing.expect(st1.la_fetched > 0);
+    try testing.expect(st1.la_recall_total >= 12);
+    try testing.expectEqual(st1.la_recall_total, st1.la_recall_hits);
+    try testing.expectEqual(@as(u64, 0), st1.decode_p0_misses);
+    try testing.expectEqual(@as(u32, 0), rt.la_win_pins_active.load(.acquire));
+
+    // 3. Re-run ExactResolve WITHOUT Lookahead and verify 0.0 bit-exact output parity.
+    var out_ref: mlx.mlx_array = .{ .ctx = null };
+    defer if (out_ref.ctx != null) {
+        _ = mlx.mlx_array_free(out_ref);
+    };
+    {
+        var rw = try rt.scheduleResolve(&.{.{
+            .req_slot = 0,
+            .layer_ord = 0,
+            .kind = .rows,
+            .rows = 1,
+            .cols = 12,
+            .logical_kL = @intCast(target_len),
+            .blocks_arr = blk_arr,
+            .is_prefill = false,
+        }});
+        defer rw.deinit();
+        try rt.waitReady(rw.seq);
+        out_ref = (try qwen4_qsa_gather.gatherQsa256Slab(s, q, rt.slab_pool_arr, scale, rw.phys_arrs[0], rw.tail_arrs[0], layout.metaHeader(@intCast(target_len), @intCast(rt.n_slabs)), layout.bits, ratio)) orelse return error.TestUnexpectedResult;
+        try mlx.check(mlx.mlx_array_eval(out_ref));
+    }
+    try testing.expectEqual(@as(f32, 0.0), try maxAbsDiffBf16(out_ref, out_la));
+
+    // 4. Orphan Lookahead (no matching ExactResolve) followed by flushEpoch + abort/reset -> 0 pin leaks!
+    _ = try rt.scheduleLookahead(.{
+        .req_slot = 0,
+        .layer_ord = 0,
+        .kind = .rows,
+        .rows = 1,
+        .cols = 12,
+        .logical_kL = @intCast(target_len),
+        .blocks_arr = blk_arr,
+        .is_prefill = false,
+    });
+    try rt.flushEpoch(s);
+    try testing.expectEqual(@as(u32, 0), rt.la_win_pins_active.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), rt.manager.ring.heldPins());
+    try rt.manager.pool.verify();
+
+    _ = try rt.endRequest(0, null);
+}
+
+test "qwen4 offload: Zero-Event GPU-Direct page_lut achieves 0.0 parity across BF16/kv8/kv4 with 0 events/pwrites and transitions seamlessly to SSD offload" {
+    try api.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const hq: c_int = 16;
+    const hkv: c_int = 2;
+    const hd: c_int = 256;
+    const ratio: c_int = 4;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    var prng = std.Random.DefaultPrng.init(0xD1EC_7107);
+    const rnd = prng.random();
+
+    // Part A: Direct LUT mode across BF16, kv8, kv4 (decode S=1, verify S=4 with partial tail, tiled prefill S=32).
+    const configs = [_]KVQuantConfig{ .dense, KVQuantConfig.affine(8), KVQuantConfig.affine(4) };
+    for (configs) |kv_cfg| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+        const bits: u8 = if (kv_cfg.isQuant()) kv_cfg.bits else 16;
+        const layout = try SlabLayout.init(@intCast(hkv), @intCast(hd), bits, @intCast(ratio));
+        const rt = try qwen4_offload.Runtime.create(testing.allocator, .{
+            .hkv = @intCast(hkv),
+            .head_dim = @intCast(hd),
+            .ratio = @intCast(ratio),
+            .trunk_kv = kv_cfg,
+            .offloaded_layers = 1,
+            .geometry = .{
+                .page_bytes = layout.page_bytes,
+                .page_tokens = @intCast(layout.page_tokens),
+                .offloaded_layers = 1,
+                .pinned_tail_slabs_per_layer = 2,
+                .max_unique_pages_per_window = 32,
+                .max_pinned_windows = 1,
+            },
+            .n_slabs = 128,
+            .max_slots = 1,
+            .dir = dir,
+            .lru_headroom_slabs = 4,
+            .keep_unsealed_tails = 2,
+            .entries_per_window = 512,
+            .max_tail_rows_per_window = 16,
+        });
+        defer rt.destroy();
+        try testing.expect(rt.isDirectLutActive());
+        try rt.beginRequest(0, 1, null);
+
+        const k_len: c_int = 99; // non-multiple of ratio=4 & page_tokens -> exercises incomplete tail block!
+        const k_all = try makeBf16Tensor(rnd, &.{ 1, hkv, k_len, hd });
+        defer _ = mlx.mlx_array_free(k_all);
+        const v_all = try makeBf16Tensor(rnd, &.{ 1, hkv, k_len, hd });
+        defer _ = mlx.mlx_array_free(v_all);
+        try appendTokensToOffload(rt, 0, 0, k_all, v_all, @intCast(k_len), 32);
+
+        try testing.expect(rt.isDirectLutActive());
+        const st0 = rt.stats();
+        try testing.expectEqual(@as(u64, 0), st0.jobs_resolved);
+        try testing.expectEqual(@as(u64, 0), st0.wait_ready_calls);
+        try testing.expectEqual(@as(u64, 0), st0.pwrites);
+        try testing.expectEqual(@as(u64, 0), st0.preads);
+
+        var ref_cache = try kv_cache.KVCache.initWithConfig(testing.allocator, 1, kv_cfg);
+        defer ref_cache.deinit();
+        ref_cache.bound(@intCast(k_len));
+        var ref_view = try ref_cache.updatePacked(0, k_all, v_all, s, 0);
+        defer ref_view.deinit();
+
+        const lut_view = try rt.pageLutForDispatch(0, 0);
+        defer lut_view.deinit();
+        const meta = layout.metaHeader(k_len, @intCast(rt.n_slabs));
+
+        // 1. Decode (S=1) & Verify (S=4): `gatherQsa256Slab` via GPU-direct `remapSlabLut`.
+        {
+            const saved_tiled = qwen4_qsa_gather.qsa_tiled_gather_override;
+            qwen4_qsa_gather.qsa_tiled_gather_override = false;
+            defer qwen4_qsa_gather.qsa_tiled_gather_override = saved_tiled;
+            for ([_]c_int{ 1, 4 }) |q_len| {
+                const q = try makeBf16Tensor(rnd, &.{ 1, hq, q_len, hd });
+                defer _ = mlx.mlx_array_free(q);
+                const blks = try makeSortedBlocks(rnd, q_len, k_len, 12, ratio);
+                defer _ = mlx.mlx_array_free(blks);
+
+                const ref_out = if (kv_cfg.isQuant())
+                    (try qwen4_qsa_gather.gatherQsa256Packed(s, q, &ref_view, scale, blks, ratio)) orelse return error.TestUnexpectedResult
+                else
+                    (try qwen4_qsa_gather.gatherQsa256(s, q, ref_view.k, ref_view.v, scale, blks, ratio)) orelse return error.TestUnexpectedResult;
+                defer _ = mlx.mlx_array_free(ref_out);
+
+                var remap = try qwen4_qsa_gather.remapSlabLut(s, blks, lut_view.arr, k_len, ratio, layout.blocks_per_slab, rt.lut_stride, false);
+                defer remap.deinit();
+                const got_out = (try qwen4_qsa_gather.gatherQsa256Slab(s, q, rt.slab_pool_arr, scale, remap.phys, remap.tail, meta, layout.bits, ratio)) orelse return error.TestUnexpectedResult;
+                defer _ = mlx.mlx_array_free(got_out);
+                rt.recordDirectLutDispatch();
+                try testing.expectEqual(@as(f32, 0.0), try maxAbsDiffBf16(got_out, ref_out));
+            }
+        }
+
+        // 2. Tiled prefill (S=32): `qsaTileUnion` + `remapSlabLut(..., true)` + `gatherQsa256TiledSlab`.
+        {
+            const saved_nax = qwen4_qsa_gather.qsa_nax_override;
+            const saved_tiled = qwen4_qsa_gather.qsa_tiled_gather_override;
+            qwen4_qsa_gather.qsa_nax_override = false;
+            qwen4_qsa_gather.qsa_tiled_gather_override = true;
+            defer {
+                qwen4_qsa_gather.qsa_nax_override = saved_nax;
+                qwen4_qsa_gather.qsa_tiled_gather_override = saved_tiled;
+            }
+            const q_pf = try makeBf16Tensor(rnd, &.{ 1, hq, 32, hd });
+            defer _ = mlx.mlx_array_free(q_pf);
+            const blks_pf = try makeSortedBlocks(rnd, 32, k_len, 12, ratio);
+            defer _ = mlx.mlx_array_free(blks_pf);
+            const ref_pf = if (kv_cfg.isQuant())
+                (try qwen4_qsa_gather.gatherQsa256Packed(s, q_pf, &ref_view, scale, blks_pf, ratio)) orelse return error.TestUnexpectedResult
+            else
+                (try qwen4_qsa_gather.gatherQsa256(s, q_pf, ref_view.k, ref_view.v, scale, blks_pf, ratio)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(ref_pf);
+
+            var tu = try qwen4_qsa_gather.qsaTileUnion(s, blks_pf, k_len, ratio);
+            defer tu.deinit();
+            var remap = try qwen4_qsa_gather.remapSlabLut(s, tu.unique_blocks, lut_view.arr, k_len, ratio, layout.blocks_per_slab, rt.lut_stride, true);
+            defer remap.deinit();
+            const got_pf = (try qwen4_qsa_gather.gatherQsa256TiledSlab(s, q_pf, rt.slab_pool_arr, scale, &tu, remap.phys, meta, layout.bits, ratio)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(got_pf);
+            rt.recordDirectLutDispatch();
+            try testing.expectEqual(@as(f32, 0.0), try maxAbsDiffBf16(got_pf, ref_pf));
+        }
+
+        const st_a = rt.stats();
+        try testing.expectEqual(@as(u64, 0), st_a.jobs_resolved);
+        try testing.expectEqual(@as(u64, 0), st_a.wait_ready_calls);
+        try testing.expectEqual(@as(u64, 0), st_a.pwrites);
+        try testing.expectEqual(@as(u64, 0), st_a.direct_lut_transitions);
+        try testing.expectEqual(@as(u64, 3), st_a.direct_lut_dispatches);
+        try rt.manager.pool.verify();
+        _ = try rt.endRequest(0, null);
+    }
+
+    // Part B: Seamless live mid-request transition (`direct_lut_active: true -> false`) + rollback + SSD eviction parity.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+        const kv_cfg = KVQuantConfig.affine(8); // 12 tok/page, 3 blocks/slab
+        const layout = try SlabLayout.init(@intCast(hkv), @intCast(hd), 8, @intCast(ratio));
+        const rt = try qwen4_offload.Runtime.create(testing.allocator, .{
+            .hkv = @intCast(hkv),
+            .head_dim = @intCast(hd),
+            .ratio = @intCast(ratio),
+            .trunk_kv = kv_cfg,
+            .offloaded_layers = 1,
+            .geometry = .{
+                .page_bytes = layout.page_bytes,
+                .page_tokens = @intCast(layout.page_tokens),
+                .offloaded_layers = 1,
+                .pinned_tail_slabs_per_layer = 2,
+                .max_unique_pages_per_window = 24,
+                .max_pinned_windows = 1,
+            },
+            .n_slabs = 48, // margin = 12 -> transitions at >= 36 slabs
+            .max_slots = 1,
+            .dir = dir,
+            .lru_headroom_slabs = 4,
+            .keep_unsealed_tails = 2,
+            .entries_per_window = 512,
+            .max_tail_rows_per_window = 16,
+        });
+        defer rt.destroy();
+        try rt.beginRequest(0, 1, null);
+
+        const total_len: c_int = 720; // 60 pages > 48 slabs!
+        const phase1_len: usize = 240; // 20 pages -> stays in Direct LUT!
+        const k_all = try makeBf16Tensor(rnd, &.{ 1, hkv, total_len, hd });
+        defer _ = mlx.mlx_array_free(k_all);
+        const v_all = try makeBf16Tensor(rnd, &.{ 1, hkv, total_len, hd });
+        defer _ = mlx.mlx_array_free(v_all);
+
+        var ref_cache = try kv_cache.KVCache.initWithConfig(testing.allocator, 1, kv_cfg);
+        defer ref_cache.deinit();
+        ref_cache.bound(@intCast(total_len));
+        var ref_view = try ref_cache.updatePacked(0, k_all, v_all, s, 0);
+        defer ref_view.deinit();
+
+        // Phase 1: Append 240 tokens in Direct LUT mode -> 0 pwrites, 0 transitions.
+        try appendTokensToOffload(rt, 0, 0, k_all, v_all, phase1_len, 48);
+        try testing.expect(rt.isDirectLutActive());
+        try testing.expectEqual(@as(u64, 0), rt.stats().pwrites);
+        try testing.expectEqual(@as(u64, 0), rt.stats().direct_lut_transitions);
+
+        // Exercise Direct LUT rollback across completed unsealed pages (240 -> 182, partial page 15) and re-append.
+        try rt.truncateLayer(0, 0, 182, s);
+        try testing.expect(rt.isDirectLutActive());
+        try testing.expectEqual(@as(usize, 182), rt.layerState(0, 0).pos);
+        try testing.expectEqual(@as(u64, 0), rt.stats().pwrites);
+        {
+            var off: usize = 182;
+            while (off < phase1_len) {
+                const chunk = @min(@as(usize, 24), phase1_len - off);
+                var ks = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ks);
+                var vs = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(vs);
+                try mlx.check(mlx.mlx_slice(&ks, k_all, &.{ 0, 0, @intCast(off), 0 }, 4, &.{ 1, hkv, @intCast(off + chunk), hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                try mlx.check(mlx.mlx_slice(&vs, v_all, &.{ 0, 0, @intCast(off), 0 }, 4, &.{ 1, hkv, @intCast(off + chunk), hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                const prep = try rt.prepareTailBlocks(0, 0, off, chunk, s);
+                const tp = try api.newData(prep.phys[0..prep.n_blks].ptr, &.{@intCast(prep.n_blks)}, .int32);
+                defer api.free(tp);
+                try qwen4_qsa_gather.appendKvSlab(s, layout.metaHeader(0, @intCast(rt.n_slabs)), layout.bits, @intCast(layout.ratio), rt.slab_pool_arr, tp, ks, vs, @intCast(off), @intCast(prep.first_blk));
+                rt.commitAppend(0, 0, off, chunk, 0);
+                off += chunk;
+            }
+        }
+        try testing.expect(rt.isDirectLutActive());
+        try rt.manager.pool.verify();
+
+        // Phase 2: Continue appending tokens 240..720 on the SAME request -> live mid-request transition to SSD offload!
+        {
+            var off: usize = phase1_len;
+            while (off < @as(usize, @intCast(total_len))) {
+                const chunk = @min(@as(usize, 48), @as(usize, @intCast(total_len)) - off);
+                var ks = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ks);
+                var vs = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(vs);
+                try mlx.check(mlx.mlx_slice(&ks, k_all, &.{ 0, 0, @intCast(off), 0 }, 4, &.{ 1, hkv, @intCast(off + chunk), hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                try mlx.check(mlx.mlx_slice(&vs, v_all, &.{ 0, 0, @intCast(off), 0 }, 4, &.{ 1, hkv, @intCast(off + chunk), hd }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                const prep = try rt.prepareTailBlocks(0, 0, off, chunk, s);
+                const tp = try api.newData(prep.phys[0..prep.n_blks].ptr, &.{@intCast(prep.n_blks)}, .int32);
+                defer api.free(tp);
+                try qwen4_qsa_gather.appendKvSlab(s, layout.metaHeader(0, @intCast(rt.n_slabs)), layout.bits, @intCast(layout.ratio), rt.slab_pool_arr, tp, ks, vs, @intCast(off), @intCast(prep.first_blk));
+                if (rt.isDirectLutActive()) {
+                    rt.commitAppend(0, 0, off, chunk, 0);
+                } else {
+                    const seq = try rt.signalAppendFence();
+                    rt.commitAppendFenced(0, 0, off, chunk, seq);
+                }
+                off += chunk;
+            }
+        }
+        try testing.expect(!rt.isDirectLutActive());
+        try testing.expectEqual(@as(u64, 1), rt.stats().direct_lut_transitions);
+        try testing.expect(rt.stats().pwrites > 0);
+        try testing.expect(rt.stats().evictions > 0);
+
+        // Phase 3: Attend to BOTH pre-transition early pages (blocks 0, 1, 6, 15 -> spilled to SSD!)
+        // and post-transition late pages (blocks 120..179) -> verify 0.0 bit-exact parity!
+        const q = try makeBf16Tensor(rnd, &.{ 1, hq, 1, hd });
+        defer _ = mlx.mlx_array_free(q);
+        var blk_ids: [16]i32 = .{ 0, 1, 6, 15, 24, 33, 45, 57, 72, 90, 108, 126, 144, 156, 168, 179 };
+        const blk_arr = try mlx.newData(&blk_ids, &.{ 1, 1, 16 }, .int32);
+        defer _ = mlx.mlx_array_free(blk_arr);
+
+        const ref_out = (try qwen4_qsa_gather.gatherQsa256Packed(s, q, &ref_view, scale, blk_arr, ratio)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(ref_out);
+
+        var rw = try rt.scheduleResolve(&.{.{
+            .req_slot = 0,
+            .layer_ord = 0,
+            .kind = .rows,
+            .rows = 1,
+            .cols = 16,
+            .logical_kL = @intCast(total_len),
+            .blocks_arr = blk_arr,
+            .is_prefill = false,
+        }});
+        defer rw.deinit();
+        try rt.waitReady(rw.seq);
+        const got_out = (try qwen4_qsa_gather.gatherQsa256Slab(s, q, rt.slab_pool_arr, scale, rw.phys_arrs[0], rw.tail_arrs[0], layout.metaHeader(total_len, @intCast(rt.n_slabs)), layout.bits, ratio)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got_out);
+        try testing.expectEqual(@as(f32, 0.0), try maxAbsDiffBf16(got_out, ref_out));
+
+        const st_b = rt.stats();
+        try testing.expectEqual(@as(u64, 0), st_b.worker_errors);
+        try testing.expect(st_b.preads > 0);
+        try rt.manager.pool.verify();
+
+        // Phase 4: Ending the sole request re-arms Direct LUT cleanly for the next request!
+        _ = try rt.endRequest(0, null);
+        try testing.expect(rt.isDirectLutActive());
+    }
 }

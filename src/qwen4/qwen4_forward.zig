@@ -27,6 +27,8 @@ const qwen4_plan = @import("qwen4_plan_exec.zig");
 const qwen4_store = @import("qwen4_store.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
 const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
+const qwen4_qsa = @import("qwen4_qsa.zig");
+const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const loop_spec = @import("../loop_spec.zig");
 
@@ -1462,6 +1464,14 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             }
 
             const si = qwen4Standin();
+            const la_target: ?usize = if (vi.pass == 0 and loop_rt == null and deferred == null and ctx.batch_slots == null and batch == 1 and seq_len <= 16 and lw.attn == .linear) blk_la: {
+                const rt = self.arch_state.qwen4.kv_offload orelse break :blk_la null;
+                const k: usize = rt.lookaheadK();
+                if (k == 0 or layer_idx + k >= n_layers) break :blk_la null;
+                const lt = layer_idx + k;
+                if (ml[lt].attn != .full) break :blk_la null;
+                break :blk_la lt;
+            } else null;
             {
                 const pq_ok = !si.hc and trunk_mod.linear_tap == null and qwen4_common.qwen4_trace == null;
                 const attn_plan: linear_mod.PreQuantPlan = if (pq_ok) switch (lw.attn) {
@@ -1473,6 +1483,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                     var pre_pq = (try qwen4_hc.hcReadPendingPreQuant(self, &h, &lw.hc_attn.?, batch, seq_len, &pending, attn_plan)) orelse break :blk_pq_attn;
                     defer pre_pq.deinit();
                     try prof.lap(pre_pq.xqArray(), .hc_read);
+                    if (la_target) |lt| {
+                        try runQsaLookaheadProbe(self, ctx, h, &ml[lt], &entries[lt], @intCast(offset), batch, seq_len);
+                    }
                     const attn_out = switch (lw.attn) {
                         .linear => |*la| try qwen4_gdn.gatedDeltaNetPreQuant(self, &pre_pq.qa, la, entry, layer_idx, batch, seq_len, is_prefill),
                         .full => |*fa| try qwen4_attn.qwen4AttnPreQuant(self, pass_ctx, &pre_pq.qa, fa, entry, kv_li, @intCast(offset), 0, batch, seq_len, is_prefill),
@@ -1488,6 +1501,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                     var pre: qwen4_hc.HcRead = if (si.hc) try qwen4_hc.hcReadStandin(self, h, batch, seq_len) else try qwen4_hc.hcReadPending(self, &h, &lw.hc_attn.?, batch, seq_len, &pending);
                     defer pre.deinit();
                     try prof.lap(pre.mixed, .hc_read);
+                    if (la_target) |lt| {
+                        try runQsaLookaheadProbe(self, ctx, h, &ml[lt], &entries[lt], @intCast(offset), batch, seq_len);
+                    }
                     const attn_out = switch (lw.attn) {
                         .linear => |*la| if (si.gdn) try standinRef(pre.mixed) else try gatedDeltaNet(self, pre.mixed, la, entry, layer_idx, batch, seq_len, is_prefill),
                         .full => |*fa| if (si.attn) try standinRef(pre.mixed) else try qwen4AttnWith(self, pass_ctx, pre.mixed, fa, entry, kv_li, @intCast(offset), 0, batch, seq_len, is_prefill),
@@ -1764,6 +1780,180 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         }
     }
     return out;
+}
+
+/// Early-Residual QSA Lookahead probe (`SUSHI_QSA_LOOKAHEAD_K=0|1|2|3`, default `2`):
+/// Runs `target_lw`'s exact `hcRead` + `idx_qk` + `q_rope` + `qsaSelectBlocks` READ-ONLY on
+/// the early residual stream `h` against existing `target_entry.qsa_pooled` (zero mutation to
+/// `h`, `target_entry`, `qsa_pooled`, or `cache`!) and enqueues a `.lookahead` offload job
+/// (signaling `ev_gpu_step` with NO `waitReady`) so `workerMain` fetches & pins predicted pages
+/// at full `W=16` P0 bandwidth behind the intervening GDN+MoE layers.
+pub fn runQsaLookaheadProbe(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    h: mlx.mlx_array,
+    target_lw: *const trunk_mod.MoeLayerWeights,
+    target_entry: *SSMCacheEntry,
+    cache_len: c_int,
+    batch: c_int,
+    seq_len: c_int,
+) !void {
+    const rt = self.arch_state.qwen4.kv_offload orelse return;
+    if (batch != 1 or seq_len <= 0 or seq_len > 16) return;
+    if (ctx.batch_slots != null) return;
+    if (target_lw.attn != .full or target_lw.hc_attn == null) return;
+    const fa = &target_lw.attn.full;
+    const si = qwen4Standin();
+    if (fa.idx_qk_w.ctx == null or si.attn_qsa or si.hc) return;
+
+    const cfg = &self.config;
+    const ratio: c_int = @intCast(cfg.indexer_compress_ratio);
+    const budget: c_int = @intCast(cfg.indexer_budget);
+    const block_topk: c_int = @divTrunc(budget, ratio);
+    const kv: c_int = cache_len + seq_len;
+    if (kv <= budget + ratio - 1 or block_topk <= 0) return;
+    if (target_entry.qsa_pooled.ctx == null) return;
+    const nb_cached: c_int = mlx.getShape(target_entry.qsa_pooled)[1];
+    if (nb_cached <= block_topk) return;
+    if (!qwen4_qsa_select.qsaPooledRowContiguous(target_entry.qsa_pooled) or !mlx.streamIsGpu(self.s)) return;
+
+    const dry = api.core_mod.dryOn();
+    const acc = qwen4_qsa_state.qsaAccel(target_entry);
+    var req_slot: u8 = 0;
+    var layer_ord: u8 = 0;
+    var pos0: usize = @intCast(cache_len);
+    if (!dry) {
+        if (!acc.offload_bound or acc.offload_ctx != @as(?*anyopaque, @ptrCast(rt))) return;
+        req_slot = acc.offload_slot;
+        layer_ord = acc.offload_ord;
+        pos0 = rt.layerState(req_slot, layer_ord).pos;
+        if (!rt.shouldLookahead(layer_ord, pos0)) return;
+    } else {
+        if (rt.lookaheadK() == 0) return;
+    }
+
+    // Subsample MTP verify rows to a contiguous prefix (`la_rows`, default 1 = committed row 0):
+    // 7x less GPU compute (`hcRead`, `idx_qk`, `qsaSelectBlocks`), zero copy, exact RoPE offset,
+    // and eliminates false-positive SSD reads from speculative draft rows 1..6.
+    const la_rows: c_int = @min(seq_len, @as(c_int, rt.lookaheadRows()));
+    var h_la_owned = mlx.mlx_array_new();
+    defer if (h_la_owned.ctx != null) {
+        _ = mlx.mlx_array_free(h_la_owned);
+    };
+    const h_la: mlx.mlx_array = if (la_rows < seq_len) blk_s: {
+        const hsh = mlx.getShape(h);
+        try mlx.check(mlx.mlx_slice(&h_la_owned, h, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, la_rows, hsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+        break :blk_s h_la_owned;
+    } else h;
+
+    var la_pre = try qwen4_hc.hcRead(self, h_la, &target_lw.hc_attn.?, batch, la_rows);
+    defer la_pre.deinit();
+
+    const n_idx: c_int = @intCast(cfg.indexer_n_heads);
+    const idx_hd: c_int = @intCast(cfg.indexer_head_dim);
+    const rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * cfg.partial_rotary_factor);
+    const la_qk = try self.qmatmul(la_pre.mixed, &fa.idx_qk);
+    defer _ = mlx.mlx_array_free(la_qk);
+
+    var q_rope = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_rope);
+    var fused_idx_q = false;
+    if ((idx_hd == 128 or idx_hd == 256) and ctx.arch_ctx.qwen4.mrope_cos_cur == null and
+        qwen4_qsa_select.fusedIdxQNormRopeApplies(self.s, la_qk, fa.idx_q_norm, self.scalars.rms_eps_arr, n_idx, la_rows, idx_hd, rope_dims))
+    blk: {
+        const use_yarn = self.yarnActive();
+        const eff_off: c_int = cache_len + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+        const rope_family: usize = if (use_yarn) 1 else 0;
+        const rope_base = mlx.mlx_optional_float{ .value = cfg.rope_theta, .has_value = !use_yarn };
+        const rope_freqs: mlx.mlx_array = if (use_yarn) self.yarn.freqs.? else .{ .ctx = null };
+        const rope_mscale: f32 = if (use_yarn) cfg.yarn_attention_factor else 1.0;
+        const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, la_rows, rope_mscale);
+        const fused_q = (try qwen4_qsa_select.fusedIdxQNormRope(
+            self.s,
+            la_qk,
+            fa.idx_q_norm,
+            angles,
+            self.scalars.rms_eps_arr,
+            n_idx,
+            la_rows,
+            idx_hd,
+            rope_dims,
+        )) orelse break :blk;
+        _ = mlx.mlx_array_free(q_rope);
+        q_rope = fused_q;
+        fused_idx_q = true;
+    }
+    if (!fused_idx_q) {
+        const strides3 = [_]c_int{ 1, 1, 1 };
+        var q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q);
+        try mlx.check(mlx.mlx_slice(&q, la_qk, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, la_rows, n_idx * idx_hd }, 3, &strides3, 3, self.s));
+        const q_shape = [_]c_int{ batch, la_rows, n_idx, idx_hd };
+        var q4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q4);
+        try mlx.check(mlx.mlx_reshape(&q4, q, &q_shape, 4, self.s));
+        const qn = try self.rmsNorm(q4, fa.idx_q_norm);
+        defer _ = mlx.mlx_array_free(qn);
+        const perm = [_]c_int{ 0, 2, 1, 3 };
+        var qt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qt);
+        try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, self.s));
+        if (ctx.arch_ctx.qwen4.mrope_cos_cur) |cos| {
+            _ = mlx.mlx_array_free(q_rope);
+            if (la_rows < seq_len) {
+                const csh = mlx.getShape(cos);
+                var cos_la = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cos_la);
+                var sin_la = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sin_la);
+                const sin = ctx.arch_ctx.qwen4.mrope_sin_cur.?;
+                try mlx.check(mlx.mlx_slice(&cos_la, cos, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ csh[0], csh[1], la_rows, csh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, self.s));
+                try mlx.check(mlx.mlx_slice(&sin_la, sin, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ csh[0], csh[1], la_rows, csh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, self.s));
+                q_rope = try self.applyMrope(qt, cos_la, sin_la, rope_dims);
+            } else {
+                q_rope = try self.applyMrope(qt, cos, ctx.arch_ctx.qwen4.mrope_sin_cur.?, rope_dims);
+            }
+        } else {
+            const eff_off: c_int = cache_len + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+            const use_yarn = self.yarnActive();
+            try mlx.check(mlx.mlx_fast_rope(&q_rope, qt, rope_dims, false, mlx.mlx_optional_float{
+                .value = cfg.rope_theta,
+                .has_value = !use_yarn,
+            }, 1.0, eff_off, if (use_yarn) self.yarn.freqs.? else .{ .ctx = null }, self.s));
+            if (use_yarn) {
+                try qwen4_common.yarnScaleRotated(self, &q_rope, rope_dims);
+            }
+        }
+    }
+
+    if (!qwen4_qsa_select.qsaScoreFusedEligibleFrom(q_rope, target_entry.qsa_pooled)) return;
+
+    const la_blocks = try qwen4_qsa.qsaSelectBlocks(
+        self,
+        q_rope,
+        .{ .ctx = null },
+        target_entry.qsa_pooled,
+        cache_len,
+        la_rows,
+        nb_cached,
+        block_topk,
+        true,
+    );
+    defer _ = mlx.mlx_array_free(la_blocks);
+    if (dry or la_blocks.ctx == null) return;
+
+    const bsh = mlx.getShape(la_blocks);
+    if (bsh.len != 3 or bsh[1] <= 0 or bsh[2] <= 0) return;
+    _ = try rt.scheduleLookahead(.{
+        .req_slot = req_slot,
+        .layer_ord = layer_ord,
+        .kind = .rows,
+        .rows = @intCast(bsh[1]),
+        .cols = @intCast(bsh[2]),
+        .logical_kL = @intCast(pos0),
+        .blocks_arr = la_blocks,
+        .is_prefill = false,
+    });
 }
 
 var bench_hydrate_tokens_cache: ?usize = null;

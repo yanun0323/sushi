@@ -1530,11 +1530,90 @@ pub const SLAB_APPEND_BF16_SOURCE =
     \\if (pb < 0 || (uint(pb) >> 4) >= uint(n_slabs)) return;
     \\const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
     \\const ulong ridx = ulong(hk * ratio + in_blk);
-    \\const ulong src_off = ((ulong)hk * (ulong)T + (ulong)r) * (ulong)D + (ulong)d;
+    \\const ulong k_off = (ulong)hk * (ulong)k_strides[1] + (ulong)r * (ulong)k_strides[2] + (ulong)d;
+    \\const ulong v_off = (ulong)hk * (ulong)v_strides[1] + (ulong)r * (ulong)v_strides[2] + (ulong)d;
     \\device bfloat16_t* kd = (device bfloat16_t*)(slab + bbase + ulong(off_kq) + ridx * ulong(D * 2));
     \\device bfloat16_t* vd = (device bfloat16_t*)(slab + bbase + ulong(off_vq) + ridx * ulong(D * 2));
-    \\kd[d] = k[src_off];
-    \\vd[d] = v[src_off];
+    \\kd[d] = k[k_off];
+    \\vd[d] = v[v_off];
+;
+
+/// Fused paired K+V affine quantize-and-pack (`kv8`/`kv4`, `GS=64`) from strided BF16 `[1, Hk, T, D]`
+/// (last stride == 1) directly into 16 KiB multi-block slabs in 1 GPU dispatch (bit-identical to
+/// `kv_quant.quantizeAffine` + `SLAB_APPEND_Q_SOURCE`, eliminating 4 dispatches & 6 temp buffers/layer).
+/// `meta`: `[0]=pos0, [1]=first_blk, [2]=page_bytes, [3]=blk_bytes, [4..9]=off_kq..off_vb, [10]=n_slabs, [11]=ratio, [12]=T, [13]=Hk, [14]=D, [15]=BITS`.
+pub const SLAB_APPEND_QFUSED_SOURCE =
+    \\const uint tid = thread_position_in_grid.x;
+    \\const int r = int(thread_position_in_grid.y);
+    \\const int hk = int(thread_position_in_grid.z);
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint g_global = tid >> 5;
+    \\const int pos0 = meta[0];
+    \\const int first_blk = meta[1];
+    \\const int page_bytes = meta[2];
+    \\const int blk_bytes = meta[3];
+    \\const int off_kq = meta[4], off_ks = meta[5], off_kb = meta[6];
+    \\const int off_vq = meta[7], off_vs = meta[8], off_vb = meta[9];
+    \\const int n_slabs = meta[10];
+    \\const int ratio = meta[11];
+    \\const int T = meta[12];
+    \\const int Hk = meta[13];
+    \\const int D = meta[14];
+    \\const int bits = meta[15];
+    \\const uint n_groups = uint(D >> 6);
+    \\if (g_global >= 2u * n_groups || r >= T || hk >= Hk) return;
+    \\const int pos = pos0 + r;
+    \\const int blk_id = pos / ratio;
+    \\const int in_blk = pos - blk_id * ratio;
+    \\const int pb = tail_phys[blk_id - first_blk];
+    \\if (pb < 0 || (uint(pb) >> 4) >= uint(n_slabs)) return;
+    \\const bool is_v = g_global >= n_groups;
+    \\const uint g = is_v ? (g_global - n_groups) : g_global;
+    \\const size_t src_base = is_v
+    \\    ? (size_t(hk) * size_t(v_strides[1]) + size_t(r) * size_t(v_strides[2]))
+    \\    : (size_t(hk) * size_t(k_strides[1]) + size_t(r) * size_t(k_strides[2]));
+    \\const device bfloat16_t* src_row = (is_v ? v : k) + src_base;
+    \\constexpr float eps = 1e-7f;
+    \\const float n_bins = float((1 << bits) - 1);
+    \\const size_t in_off = size_t(g) * 64u + size_t(lane) * 2u;
+    \\float w0 = float(src_row[in_off]);
+    \\float w1 = float(src_row[in_off + 1u]);
+    \\float w_min = simd_min(min(w0, w1));
+    \\float w_max = simd_max(max(max(w0, w1), 0.0f));
+    \\float scale = max((w_max - w_min) / n_bins, eps);
+    \\bool side = abs(w_min) > abs(w_max);
+    \\scale = side ? scale : -scale;
+    \\float edge = side ? w_min : w_max;
+    \\float q0 = round(edge / scale);
+    \\bool at_zero = q0 == 0.0f;
+    \\scale = at_zero ? scale : edge / q0;
+    \\float bias = at_zero ? 0.0f : edge;
+    \\const ulong bbase = ulong(uint(pb) >> 4) * ulong(page_bytes) + ulong(uint(pb) & 0xFu) * ulong(blk_bytes);
+    \\const ulong ridx = ulong(hk * ratio + in_blk);
+    \\if (lane == 0u) {
+    \\  const int off_s = is_v ? off_vs : off_ks;
+    \\  const int off_b = is_v ? off_vb : off_kb;
+    \\  device bfloat16_t* sd = (device bfloat16_t*)(slab + bbase + ulong(off_s) + ridx * ulong(n_groups * 2u));
+    \\  device bfloat16_t* bd = (device bfloat16_t*)(slab + bbase + ulong(off_b) + ridx * ulong(n_groups * 2u));
+    \\  sd[g] = bfloat16_t(scale);
+    \\  bd[g] = bfloat16_t(bias);
+    \\}
+    \\uint8_t qv0 = uint8_t(min(round((w0 - bias) / scale), n_bins));
+    \\uint8_t qv1 = uint8_t(min(round((w1 - bias) / scale), n_bins));
+    \\const ulong row_words = (ulong(D) * ulong(bits)) >> 5;
+    \\const ulong g_words = (64ul * ulong(bits)) >> 5;
+    \\const int off_q = is_v ? off_vq : off_kq;
+    \\device uint32_t* qd = (device uint32_t*)(slab + bbase + ulong(off_q) + ridx * row_words * 4ul) + ulong(g) * g_words;
+    \\if (bits == 8) {
+    \\  uint32_t h0 = uint32_t(qv0) | (uint32_t(qv1) << 8);
+    \\  uint32_t h1 = simd_shuffle_down(h0, 1);
+    \\  if ((lane & 1u) == 0u) qd[lane >> 1] = h0 | (h1 << 16);
+    \\} else {
+    \\  uint32_t b0 = uint32_t(qv0) | (uint32_t(qv1) << 4);
+    \\  uint32_t h0 = b0 | (simd_shuffle_down(b0, 1) << 8);
+    \\  uint32_t h1 = simd_shuffle_down(h0, 2);
+    \\  if ((lane & 3u) == 0u) qd[lane >> 2] = h0 | (h1 << 16);
+    \\}
 ;
 
 /// In-place scatter of affine-quantized (`kv8`/`kv6`/`kv4` g64) `[1, Hk, T, W]` U32 + `[1, Hk, T, G]` BF16
@@ -1582,8 +1661,69 @@ pub const SLAB_APPEND_Q_SOURCE =
     \\}
 ;
 
+/// Zero-Event GPU-Direct logical-block -> bit-packed `(slab_id << 4) | sub_blk` remapper using
+/// a flat per-(slot, layer) `page_lut` in `MTLStorageModeShared` (same Metal CB, zero Split-CBs,
+/// zero `MTLSharedEvent`s, bit-identical to `Runtime.resolveOneReq` for both `.rows` and `.tiled`).
+/// `meta`: `[0]=rows, [1]=cols, [2]=kL, [3]=ratio, [4]=bps, [5]=lut_stride, [6]=is_tiled`.
+pub const SLAB_LUT_REMAP_SOURCE =
+    \\const int col = int(thread_position_in_grid.x);
+    \\const int row = int(thread_position_in_grid.y);
+    \\const int rows = meta[0];
+    \\const int cols = meta[1];
+    \\const int kL = meta[2];
+    \\const int ratio = meta[3];
+    \\const int bps = meta[4];
+    \\const int lut_stride = meta[5];
+    \\const int is_tiled = meta[6];
+    \\if (col >= cols || row >= rows) return;
+    \\const int max_valid_blk = (kL + ratio - 1) / ratio;
+    \\const int out_idx = row * cols + col;
+    \\if (is_tiled == 0) {
+    \\  const int p = (kL - rows) + row;
+    \\  const int complete = (p + 1) / ratio;
+    \\  const int valid_cnt = metal::min(complete, cols);
+    \\  if (col < valid_cnt) {
+    \\    const int b = blocks[size_t(row) * size_t(blocks_strides[1]) + size_t(col) * size_t(blocks_strides[2])];
+    \\    if (b >= 0 && b < max_valid_blk) {
+    \\      const int pg = b / bps;
+    \\      const int sub = b - pg * bps;
+    \\      const int slab = (pg < lut_stride) ? page_lut[pg] : -1;
+    \\      phys_out[out_idx] = (slab >= 0) ? ((slab << 4) | sub) : -1;
+    \\    } else {
+    \\      phys_out[out_idx] = -1;
+    \\    }
+    \\  } else {
+    \\    phys_out[out_idx] = -1;
+    \\  }
+    \\  if (col == 0) {
+    \\    const int ntail = (p + 1) - complete * ratio;
+    \\    if (ntail > 0 && complete < max_valid_blk) {
+    \\      const int pg = complete / bps;
+    \\      const int sub = complete - pg * bps;
+    \\      const int slab = (pg < lut_stride) ? page_lut[pg] : -1;
+    \\      tail_out[row] = (slab >= 0) ? ((slab << 4) | sub) : 0;
+    \\    } else {
+    \\      tail_out[row] = 0;
+    \\    }
+    \\  }
+    \\} else {
+    \\  const int b = blocks[size_t(row) * size_t(blocks_strides[1]) + size_t(col) * size_t(blocks_strides[2])];
+    \\  if (b >= 0 && b < max_valid_blk) {
+    \\    const int pg = b / bps;
+    \\    const int sub = b - pg * bps;
+    \\    const int slab = (pg < lut_stride) ? page_lut[pg] : -1;
+    \\    phys_out[out_idx] = (slab >= 0) ? ((slab << 4) | sub) : -1;
+    \\  } else {
+    \\    phys_out[out_idx] = -1;
+    \\  }
+    \\  if (col == 0) tail_out[row] = 0;
+    \\}
+;
+
 var slab_append_bf16_kernel: ?api.Kernel = null;
 var slab_append_q_kernel: ?api.Kernel = null;
+var slab_append_qfused_kernel: ?api.Kernel = null;
+var slab_lut_remap_kernel: ?api.Kernel = null;
 var attn_qsa256_slab_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var attn_qsa256_tiled_slab_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var qsa_nax_slab_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
@@ -1617,6 +1757,89 @@ fn getSlabAppendQKernel() !api.Kernel {
     );
     slab_append_q_kernel = k;
     return k;
+}
+
+fn getSlabAppendQFusedKernel() !api.Kernel {
+    if (slab_append_qfused_kernel) |k| return k;
+    const k = try api.createKernel(
+        "sushi_qwen4_slab_append_qfused",
+        &.{ "k", "v", "tail_phys", "meta" },
+        &.{"slab"},
+        SLAB_APPEND_QFUSED_SOURCE,
+        "",
+        false,
+        false,
+    );
+    slab_append_qfused_kernel = k;
+    return k;
+}
+
+fn getSlabLutRemapKernel() !api.Kernel {
+    if (slab_lut_remap_kernel) |k| return k;
+    const k = try api.createKernel(
+        "sushi_qwen4_slab_lut_remap",
+        &.{ "blocks", "page_lut", "meta" },
+        &.{ "phys_out", "tail_out" },
+        SLAB_LUT_REMAP_SOURCE,
+        "",
+        false,
+        false,
+    );
+    slab_lut_remap_kernel = k;
+    return k;
+}
+
+pub const LutRemapResult = struct {
+    phys: mlx.mlx_array,
+    tail: mlx.mlx_array,
+
+    pub fn deinit(self: *LutRemapResult) void {
+        api.free(self.phys);
+        api.free(self.tail);
+        self.phys = api.none;
+        self.tail = api.none;
+    }
+};
+
+/// GPU-Direct logical-block -> bit-packed `(slab_id << 4) | sub_blk` remapper via `page_lut`.
+/// Runs inside the exact same Metal CB with zero Split-CBs and zero `MTLSharedEvent`s.
+pub fn remapSlabLut(
+    _: mlx.mlx_stream,
+    blocks: mlx.mlx_array,
+    page_lut: mlx.mlx_array,
+    logical_kL: i32,
+    ratio: c_int,
+    bps: u32,
+    lut_stride: u32,
+    is_tiled: bool,
+) !LutRemapResult {
+    const bsh = mlx.getShape(blocks);
+    if (bsh.len != 3 or bsh[0] != 1 or bsh[1] <= 0 or bsh[2] <= 0 or ratio <= 0 or bps == 0) {
+        return error.ShapeMismatch;
+    }
+    const rows: c_int = bsh[1];
+    const cols: c_int = bsh[2];
+    const mv = [_]i32{
+        @intCast(rows),
+        @intCast(cols),
+        logical_kL,
+        @intCast(ratio),
+        @intCast(bps),
+        @intCast(lut_stride),
+        if (is_tiled) 1 else 0,
+    };
+    const meta = try api.newData(&mv, &.{7}, .int32);
+    defer api.free(meta);
+
+    const cfg = try api.newKernelConfig();
+    defer api.freeKernelConfig(cfg);
+    try cfg.addOutput(&.{ 1, rows, cols }, .int32);
+    try cfg.addOutput(&.{rows}, .int32);
+    const tg_x: c_int = @min(@max(@divTrunc(cols + 31, 32) * 32, 32), 256);
+    cfg.grid = .{ @divTrunc(cols + tg_x - 1, tg_x) * tg_x, rows, 1 };
+    cfg.group = .{ tg_x, 1, 1 };
+    const outs = try api.launch2(try getSlabLutRemapKernel(), &.{ blocks, page_lut, meta }, cfg);
+    return .{ .phys = outs[0], .tail = outs[1] };
 }
 
 fn getAttnQsa256SlabKernel(is_packed: bool) !mlx.mlx_fast_metal_kernel {
@@ -1702,10 +1925,14 @@ pub fn appendKvSlab(
     const t = sh[2];
     const d = sh[3];
     if (hkv != slab_meta[10] or ratio <= 0) return error.ShapeMismatch;
-    const kc = try api.contiguous(k_in);
-    defer api.free(kc);
-    const vc = try api.contiguous(v_in);
-    defer api.free(vc);
+    const kst = mlx.mlx_array_strides(k_in);
+    const vst = mlx.mlx_array_strides(v_in);
+    const k_direct = kst[3] == 1 and mlx.mlx_array_dtype(k_in) == .bfloat16;
+    const v_direct = vst[3] == 1 and mlx.mlx_array_dtype(v_in) == .bfloat16;
+    const kc = if (k_direct) k_in else try api.contiguous(k_in);
+    defer if (!k_direct) api.free(kc);
+    const vc = if (v_direct) v_in else try api.contiguous(v_in);
+    defer if (!v_direct) api.free(vc);
 
     const cfg = try api.newKernelConfig();
     defer api.freeKernelConfig(cfg);
@@ -1735,9 +1962,45 @@ pub fn appendKvSlab(
     }
 
     const gs: u32 = 64;
-    var kq = try kv_quant.quantizeAffine(s, kc, gs, bits);
+    if ((bits == 8 or bits == 4) and @rem(d, @as(c_int, @intCast(gs))) == 0 and
+        mlx.mlx_array_dtype(kc) == .bfloat16 and mlx.mlx_array_dtype(vc) == .bfloat16)
+    {
+        const n_groups: c_int = @divExact(d, @as(c_int, @intCast(gs)));
+        const mv = [_]i32{
+            pos0,
+            first_blk,
+            slab_meta[2],
+            slab_meta[3],
+            slab_meta[4],
+            slab_meta[5],
+            slab_meta[6],
+            slab_meta[7],
+            slab_meta[8],
+            slab_meta[9],
+            slab_meta[1],
+            ratio,
+            t,
+            hkv,
+            d,
+            @intCast(bits),
+        };
+        const meta = try api.newData(&mv, &.{16}, .int32);
+        defer api.free(meta);
+        const total_threads: c_int = 2 * n_groups * 32;
+        const tg_x: c_int = @min(total_threads, 256);
+        cfg.grid = .{ @divTrunc(total_threads + tg_x - 1, tg_x) * tg_x, t, hkv };
+        cfg.group = .{ tg_x, 1, 1 };
+        try api.launchInPlace(try getSlabAppendQFusedKernel(), &.{ kc, vc, tail_phys, meta }, cfg, &.{slab});
+        return;
+    }
+
+    const kc_q = if (!k_direct) kc else try api.contiguous(k_in);
+    defer if (k_direct) api.free(kc_q);
+    const vc_q = if (!v_direct) vc else try api.contiguous(v_in);
+    defer if (v_direct) api.free(vc_q);
+    var kq = try kv_quant.quantizeAffine(s, kc_q, gs, bits);
     defer kq.deinit();
-    var vq = try kv_quant.quantizeAffine(s, vc, gs, bits);
+    var vq = try kv_quant.quantizeAffine(s, vc_q, gs, bits);
     defer vq.deinit();
     const w: c_int = @divExact(d * @as(c_int, bits), 32);
     const g: c_int = @divExact(d, @as(c_int, @intCast(gs)));

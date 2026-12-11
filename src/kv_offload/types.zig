@@ -93,23 +93,26 @@ pub const Config = struct {
 
 /// Slabs of headroom the evictor keeps beyond the pinned tails and windows (`PageGeometry.requiredSlabs`).
 pub const auto_lru_headroom_slabs: u32 = 4;
-/// The auto pool targets `auto_working_set_num / auto_working_set_den` (`4.5x`) times the summed per-layer unique
-/// pages of one resolution window, so a depth-6 MTP verify (7 rows' union) and layer-to-layer overlap stay resident
-/// at <= 10% decode overhead (~384 MiB on Qwen4-35B-A3B c=1).
-pub const auto_working_set_num: u64 = 9;
-pub const auto_working_set_den: u64 = 2;
+/// The auto pool targets `auto_working_set_num / auto_working_set_den` (`12x`) times the summed per-layer unique
+/// pages of one resolution window, sizing cleanly to ~1 GiB on Qwen4-35B-A3B c=1 when RAM allows so 64K stays
+/// near-0-miss and 800K retains a much larger hot working set while leaving >2 GiB headroom for 1M auto-context.
+pub const auto_working_set_num: u64 = 12;
+pub const auto_working_set_den: u64 = 1;
 /// The auto pool is rounded up to this granule.
 pub const auto_pool_granule_bytes: u64 = 64 << 20;
+/// Maximum per-seat auto slab pool target (`1 GiB` per concurrent seat, leaving >= 2 GiB headroom
+/// for 1M auto-context on a 32 GB Mac while keeping 64K 100% RAM-resident at c=1).
+pub const auto_seat_cap_bytes: u64 = 1024 << 20;
 /// The auto pool never exceeds `avail_room / auto_room_divisor` (a 6th of the room the plan may use,
 /// leaving >= 83% of remaining headroom for per-token context growth).
 pub const auto_room_divisor: u64 = 6;
 
-/// D97's deterministic slab-pool size for `--kv-offload on`: `4.5x` the summed unique pages of one window across
+/// D97's deterministic slab-pool size for `--kv-offload on`: `12x` the summed unique pages of one window across
 /// `max_conc` requests and every offloaded layer, plus the pinned tails and LRU headroom, rounded up to
 /// `auto_pool_granule_bytes`, clamped between the static admission minimum (`PageGeometry.requiredSlabs`: the evictor
-/// can never find every slab pinned) and `avail_room / auto_room_divisor` (page-aligned; the minimum wins when the
-/// room is smaller). `override_bytes != 0` (the internal `SUSHI_KV_OFFLOAD_RAM_MB` benchmark knob) replaces the
-/// target but is still raised to the minimum. 0 when the geometry offloads nothing. Pure: no globals, no I/O.
+/// can never find every slab pinned) and `min(conc * auto_seat_cap_bytes, avail_room / auto_room_divisor)`
+/// (page-aligned; the minimum wins when the room is smaller). `override_bytes != 0` (the internal
+/// `SUSHI_KV_OFFLOAD_RAM_MB` benchmark knob) replaces the target but is still raised to the minimum.
 pub fn autoSlabPoolBytes(g: PageGeometry, max_conc: u32, avail_room: u64, override_bytes: u64) u64 {
     if (g.offloaded_layers == 0 or g.page_bytes == 0) return 0;
     const conc: u32 = @max(max_conc, 1);
@@ -119,7 +122,8 @@ pub fn autoSlabPoolBytes(g: PageGeometry, max_conc: u32, avail_room: u64, overri
     const window: u64 = @as(u64, conc) *| g.offloaded_layers *| g.max_unique_pages_per_window;
     const ws_slabs: u64 = (window *| auto_working_set_num +| (auto_working_set_den - 1)) / auto_working_set_den;
     const wanted: u64 = (ws_slabs +| g.activeTailSlabs(conc) +| auto_lru_headroom_slabs) *| page;
-    const cap_raw: u64 = avail_room / auto_room_divisor;
+    const seat_cap: u64 = @as(u64, conc) *| auto_seat_cap_bytes;
+    const cap_raw: u64 = @min(avail_room / auto_room_divisor, seat_cap);
     const cap: u64 = cap_raw -| (cap_raw % page);
     const rounded = std.mem.alignForward(u64, wanted, auto_pool_granule_bytes);
     return @max(min_bytes, @min(rounded, cap));
@@ -214,15 +218,15 @@ test "autoSlabPoolBytes: deterministic, granule-rounded, clamped between the sta
     const t = std.testing;
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;
-    // Qwen4-35B-A3B resident: 10 trunk QSA layers, 513 unique pages per window -> 4.5x = ~361 MiB -> 384 MiB granule.
+    // Qwen4-35B-A3B resident: 10 trunk QSA layers, 513 unique pages per window -> 12x = ~962 MiB -> 1024 MiB granule.
     const g10: PageGeometry = .{ .offloaded_layers = 10, .max_unique_pages_per_window = 513, .max_pinned_windows = 2 };
-    try t.expectEqual(@as(u64, 384) * MiB, autoSlabPoolBytes(g10, 1, 32 * GiB, 0));
+    try t.expectEqual(@as(u64, 1024) * MiB, autoSlabPoolBytes(g10, 1, 32 * GiB, 0));
     // Qwen4 + MTP: 11 offloaded layers, 513 unique pages per window, 3 pinned tails, 2 pinned windows.
     const g: PageGeometry = .{ .offloaded_layers = 11, .max_unique_pages_per_window = 513, .max_pinned_windows = 2 };
     const min1 = g.requiredSlabs(1, auto_lru_headroom_slabs) * g.page_bytes;
-    // 4.5 x (11 * 513) slabs + tails + headroom = ~397 MiB, rounded up to a 64 MiB granule = 448 MiB.
+    // 12 x (11 * 513) slabs + tails + headroom = ~1058 MiB, capped at 1024 MiB/seat.
     const auto1 = autoSlabPoolBytes(g, 1, 32 * GiB, 0);
-    try t.expectEqual(@as(u64, 448) * MiB, auto1);
+    try t.expectEqual(@as(u64, 1024) * MiB, auto1);
     try t.expectEqual(auto1, autoSlabPoolBytes(g, 1, 32 * GiB, 0));
     try t.expect(auto1 >= min1 and auto1 % auto_pool_granule_bytes == 0 and auto1 % g.page_bytes == 0);
     // More concurrency, more pool, never below the static admission minimum for that concurrency.

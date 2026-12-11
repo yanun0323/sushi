@@ -919,6 +919,32 @@ pub const specs: []const KernelSpec = &.{
         .params = &.{},
     },
     .{
+        .name = "sushi_qwen4_slab_append_qfused",
+        .source = qgat.SLAB_APPEND_QFUSED_SOURCE,
+        .inputs = &.{
+            .{ .name = "k", .ty = fix(.bfloat16) },
+            .{ .name = "v", .ty = fix(.bfloat16) },
+            .{ .name = "tail_phys", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "slab", .ty = fix(.uint8) }},
+        .params = &.{},
+    },
+    .{
+        .name = "sushi_qwen4_slab_lut_remap",
+        .source = qgat.SLAB_LUT_REMAP_SOURCE,
+        .inputs = &.{
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "page_lut", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "phys_out", .ty = fix(.int32) },
+            .{ .name = "tail_out", .ty = fix(.int32) },
+        },
+        .params = &.{},
+    },
+    .{
         .name = "sushi_qwen4_slab_append_q",
         .source = qgat.SLAB_APPEND_Q_SOURCE,
         .inputs = &.{
